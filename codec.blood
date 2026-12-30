@@ -1,0 +1,626 @@
+/// Deterministic, zero-dependency binary wire codec for Raft messages, log entries,
+/// snapshots, hard state, configuration states, and configuration changes (`caps: []`).
+///
+/// Format:
+/// - 2-byte envelope header: `[CODEC_VERSION (0x01), type_tag]`
+/// - Canonical LEB128 unsigned varints (strictly rejecting overlong encodings & >64-bit overflows)
+/// - Exact ZigZag encoding for signed `i64` fields (`Message.priority`)
+/// - Length-prefixed byte slices with anti-DoS ceilings (`CODEC_MAX_COLLECTION_LEN`, `CODEC_MAX_BYTES`)
+/// - Remaining-byte pre-allocation checks and strict trailing-byte rejection.
+namespace raft
+
+/// Current binary wire format version.
+pub const CODEC_VERSION: u8 = 1u8
+
+/// Wire envelope type tags.
+pub const TAG_ENTRY: u8 = 1u8
+pub const TAG_HARD_STATE: u8 = 2u8
+pub const TAG_CONF_STATE: u8 = 3u8
+pub const TAG_SNAPSHOT: u8 = 4u8
+pub const TAG_CONF_CHANGE: u8 = 5u8
+pub const TAG_CONF_CHANGE_V2: u8 = 6u8
+pub const TAG_MESSAGE: u8 = 7u8
+
+/// Anti-DoS upper bounds enforced before any allocation during decode.
+pub const CODEC_MAX_COLLECTION_LEN: u64 = 1_048_576u64
+pub const CODEC_MAX_BYTES: u64 = 67_108_864u64
+
+// ---------------------------------------------------------------------------
+// Low-level canonical varint, ZigZag, byte-slice, and tag primitives
+// ---------------------------------------------------------------------------
+
+priv fn write_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    loop {
+        let low: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(low)
+            break
+        } else {
+            out.push(low | 0x80u8)
+        }
+    }
+}
+
+priv fn read_varint(mut r: std.bytes.Reader) -> u64 fails { CodecError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    for idx in 0u64..10u64 {
+        let b: u8 = match r.u8() {
+            .Some(v) => v,
+            .None => fail CodecError.UnexpectedEof,
+        }
+        if idx == 9u64 {
+            if b == 1u8 {
+                return acc | (1u64 << 63u64)
+            }
+            fail CodecError.MalformedVarint
+        }
+        let payload: u64 = (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            if idx > 0u64 && payload == 0u64 {
+                fail CodecError.MalformedVarint
+            }
+            return acc | (payload << shift)
+        }
+        acc = acc | (payload << shift)
+        shift += 7u64
+    }
+    fail CodecError.MalformedVarint
+}
+
+@inline
+priv fn zigzag_encode_i64(n: i64) -> u64 {
+    if n >= 0i64 {
+        n.to_u64() << 1u64
+    } else {
+        let mag: u64 = (-(n + 1i64)).to_u64()
+        (mag << 1u64) | 1u64
+    }
+}
+
+@inline
+priv fn zigzag_decode_i64(u: u64) -> i64 {
+    let half: u64 = u >> 1u64
+    if (u & 1u64) == 0u64 {
+        half.to_i64()
+    } else {
+        -(half.to_i64()) - 1i64
+    }
+}
+
+@inline
+priv fn write_header(mut out: Vec<u8>, tag: u8) {
+    out.push(CODEC_VERSION)
+    out.push(tag)
+}
+
+priv fn read_header(mut r: std.bytes.Reader, expected_tag: u8) fails { CodecError } {
+    let ver: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if ver != CODEC_VERSION {
+        fail CodecError.BadVersion { got: ver }
+    }
+    let tag: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if tag != expected_tag {
+        fail CodecError.BadTag { expected: expected_tag, got: tag }
+    }
+}
+
+@inline
+priv fn check_eof(r: std.bytes.Reader) fails { CodecError } {
+    if !r.is_empty() {
+        fail CodecError.TrailingBytes
+    }
+}
+
+priv fn read_count(mut r: std.bytes.Reader, min_entry_bytes: u64) -> u64 fails { CodecError } {
+    let n: u64 = read_varint(mut r)?
+    if n > CODEC_MAX_COLLECTION_LEN {
+        fail CodecError.LimitExceeded
+    }
+    let rem: u64 = r.remaining()
+    let max_possible: u64 = if min_entry_bytes > 1u64 { rem / min_entry_bytes } else { rem }
+    if n > max_possible {
+        fail CodecError.UnexpectedEof
+    }
+    n
+}
+
+@inline
+priv fn write_bool(mut out: Vec<u8>, v: bool) {
+    out.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { CodecError } {
+    let b: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail CodecError.InvalidBool { got: b }
+    }
+}
+
+priv fn write_bytes(mut out: Vec<u8>, bs: [u8]) {
+    write_varint(mut out, bs.len)
+    if bs.len > 0u64 {
+        out.push_bytes(bs)
+    }
+}
+
+priv fn read_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { CodecError } {
+    let len: u64 = read_varint(mut r)?
+    if len > CODEC_MAX_BYTES {
+        fail CodecError.LimitExceeded
+    }
+    if len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let slice: [u8] = match r.take(len) {
+        .Some(s) => s,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    out.push_bytes(slice)
+    out
+}
+
+priv fn write_u64_vec(mut out: Vec<u8>, xs: [u64]) {
+    write_varint(mut out, xs.len)
+    for i in 0u64..xs.len {
+        write_varint(mut out, xs[i])
+    }
+}
+
+priv fn read_u64_vec(mut r: std.bytes.Reader) -> Vec<u64> fails { CodecError } {
+    let n: u64 = read_count(mut r, 1u64)?
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n {
+        out.push(read_varint(mut r)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Enum tag mappings
+// ---------------------------------------------------------------------------
+
+priv fn entry_type_to_u64(t: EntryType) -> u64 {
+    match t {
+        EntryType.Normal => 0u64,
+        EntryType.ConfChange => 1u64,
+        EntryType.ConfChangeV2 => 2u64,
+    }
+}
+
+priv fn entry_type_from_u64(v: u64) -> EntryType fails { CodecError } {
+    if v == 0u64 {
+        EntryType.Normal
+    } else if v == 1u64 {
+        EntryType.ConfChange
+    } else if v == 2u64 {
+        EntryType.ConfChangeV2
+    } else {
+        fail CodecError.InvalidEnum { got: v }
+    }
+}
+
+priv fn conf_change_type_to_u64(t: ConfChangeType) -> u64 {
+    match t {
+        ConfChangeType.AddNode => 0u64,
+        ConfChangeType.RemoveNode => 1u64,
+        ConfChangeType.AddLearnerNode => 2u64,
+    }
+}
+
+priv fn conf_change_type_from_u64(v: u64) -> ConfChangeType fails { CodecError } {
+    if v == 0u64 {
+        ConfChangeType.AddNode
+    } else if v == 1u64 {
+        ConfChangeType.RemoveNode
+    } else if v == 2u64 {
+        ConfChangeType.AddLearnerNode
+    } else {
+        fail CodecError.InvalidEnum { got: v }
+    }
+}
+
+priv fn conf_change_transition_to_u64(t: ConfChangeTransition) -> u64 {
+    match t {
+        ConfChangeTransition.Auto => 0u64,
+        ConfChangeTransition.Implicit => 1u64,
+        ConfChangeTransition.Explicit => 2u64,
+    }
+}
+
+priv fn conf_change_transition_from_u64(v: u64) -> ConfChangeTransition fails { CodecError } {
+    if v == 0u64 {
+        ConfChangeTransition.Auto
+    } else if v == 1u64 {
+        ConfChangeTransition.Implicit
+    } else if v == 2u64 {
+        ConfChangeTransition.Explicit
+    } else {
+        fail CodecError.InvalidEnum { got: v }
+    }
+}
+
+priv fn msg_type_to_u64(t: MessageType) -> u64 {
+    match t {
+        MessageType.Hup => 0u64,
+        MessageType.Beat => 1u64,
+        MessageType.Propose => 2u64,
+        MessageType.Append => 3u64,
+        MessageType.AppendResponse => 4u64,
+        MessageType.RequestVote => 5u64,
+        MessageType.RequestVoteResponse => 6u64,
+        MessageType.Snapshot => 7u64,
+        MessageType.Heartbeat => 8u64,
+        MessageType.HeartbeatResponse => 9u64,
+        MessageType.Unreachable => 10u64,
+        MessageType.SnapStatus => 11u64,
+        MessageType.CheckQuorum => 12u64,
+        MessageType.TransferLeader => 13u64,
+        MessageType.TimeoutNow => 14u64,
+        MessageType.ReadIndex => 15u64,
+        MessageType.ReadIndexResp => 16u64,
+        MessageType.RequestPreVote => 17u64,
+        MessageType.RequestPreVoteResponse => 18u64,
+    }
+}
+
+priv fn msg_type_from_u64(v: u64) -> MessageType fails { CodecError } {
+    match v {
+        0u64 => MessageType.Hup,
+        1u64 => MessageType.Beat,
+        2u64 => MessageType.Propose,
+        3u64 => MessageType.Append,
+        4u64 => MessageType.AppendResponse,
+        5u64 => MessageType.RequestVote,
+        6u64 => MessageType.RequestVoteResponse,
+        7u64 => MessageType.Snapshot,
+        8u64 => MessageType.Heartbeat,
+        9u64 => MessageType.HeartbeatResponse,
+        10u64 => MessageType.Unreachable,
+        11u64 => MessageType.SnapStatus,
+        12u64 => MessageType.CheckQuorum,
+        13u64 => MessageType.TransferLeader,
+        14u64 => MessageType.TimeoutNow,
+        15u64 => MessageType.ReadIndex,
+        16u64 => MessageType.ReadIndexResp,
+        17u64 => MessageType.RequestPreVote,
+        18u64 => MessageType.RequestPreVoteResponse,
+        _ => fail CodecError.InvalidEnum { got: v },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal body encoders & decoders
+// ---------------------------------------------------------------------------
+
+priv fn write_entry_body(mut out: Vec<u8>, e: Entry) {
+    write_varint(mut out, entry_type_to_u64(e.entry_type))
+    write_varint(mut out, e.term)
+    write_varint(mut out, e.index)
+    write_bytes(mut out, e.data.view_of())
+    write_bytes(mut out, e.context.view_of())
+}
+
+priv fn read_entry_body(mut r: std.bytes.Reader) -> Entry fails { CodecError } {
+    let et: EntryType = entry_type_from_u64(read_varint(mut r)?)?
+    let term: u64 = read_varint(mut r)?
+    let index: u64 = read_varint(mut r)?
+    let data: Vec<u8> = read_bytes(mut r)?
+    let context: Vec<u8> = read_bytes(mut r)?
+    Entry {
+        entry_type: et,
+        term,
+        index,
+        data: move data,
+        context: move context,
+    }
+}
+
+priv fn write_hard_state_body(mut out: Vec<u8>, hs: HardState) {
+    write_varint(mut out, hs.term)
+    write_varint(mut out, hs.vote)
+    write_varint(mut out, hs.commit)
+}
+
+priv fn read_hard_state_body(mut r: std.bytes.Reader) -> HardState fails { CodecError } {
+    let term: u64 = read_varint(mut r)?
+    let vote: u64 = read_varint(mut r)?
+    let commit: u64 = read_varint(mut r)?
+    HardState { term, vote, commit }
+}
+
+priv fn write_conf_state_body(mut out: Vec<u8>, cs: ConfState) {
+    write_u64_vec(mut out, cs.voters.view_of())
+    write_u64_vec(mut out, cs.learners.view_of())
+    write_u64_vec(mut out, cs.voters_outgoing.view_of())
+    write_u64_vec(mut out, cs.learners_next.view_of())
+    write_bool(mut out, cs.auto_leave)
+}
+
+priv fn read_conf_state_body(mut r: std.bytes.Reader) -> ConfState fails { CodecError } {
+    let voters: Vec<u64> = read_u64_vec(mut r)?
+    let learners: Vec<u64> = read_u64_vec(mut r)?
+    let voters_outgoing: Vec<u64> = read_u64_vec(mut r)?
+    let learners_next: Vec<u64> = read_u64_vec(mut r)?
+    let auto_leave: bool = read_bool(mut r)?
+    ConfState {
+        voters: move voters,
+        learners: move learners,
+        voters_outgoing: move voters_outgoing,
+        learners_next: move learners_next,
+        auto_leave,
+    }
+}
+
+priv fn write_snapshot_body(mut out: Vec<u8>, snap: Snapshot) {
+    write_varint(mut out, snap.metadata.index)
+    write_varint(mut out, snap.metadata.term)
+    write_conf_state_body(mut out, snap.metadata.conf_state)
+    write_bytes(mut out, snap.data.view_of())
+}
+
+priv fn read_snapshot_body(mut r: std.bytes.Reader) -> Snapshot fails { CodecError } {
+    let index: u64 = read_varint(mut r)?
+    let term: u64 = read_varint(mut r)?
+    let conf_state: ConfState = read_conf_state_body(mut r)?
+    let data: Vec<u8> = read_bytes(mut r)?
+    Snapshot {
+        data: move data,
+        metadata: SnapshotMetadata {
+            conf_state: move conf_state,
+            index,
+            term,
+        },
+    }
+}
+
+priv fn write_conf_change_body(mut out: Vec<u8>, cc: ConfChange) {
+    write_varint(mut out, cc.id)
+    write_varint(mut out, conf_change_type_to_u64(cc.change_type))
+    write_varint(mut out, cc.node_id)
+    write_bytes(mut out, cc.context.view_of())
+}
+
+priv fn read_conf_change_body(mut r: std.bytes.Reader) -> ConfChange fails { CodecError } {
+    let id: u64 = read_varint(mut r)?
+    let change_type: ConfChangeType = conf_change_type_from_u64(read_varint(mut r)?)?
+    let node_id: u64 = read_varint(mut r)?
+    let context: Vec<u8> = read_bytes(mut r)?
+    ConfChange {
+        id,
+        change_type,
+        node_id,
+        context: move context,
+    }
+}
+
+priv fn write_conf_change_v2_body(mut out: Vec<u8>, cc: ConfChangeV2) {
+    write_varint(mut out, conf_change_transition_to_u64(cc.transition))
+    write_varint(mut out, cc.changes.len())
+    for i in 0u64..cc.changes.len() {
+        write_varint(mut out, conf_change_type_to_u64(cc.changes[i].change_type))
+        write_varint(mut out, cc.changes[i].node_id)
+    }
+    write_bytes(mut out, cc.context.view_of())
+}
+
+priv fn read_conf_change_v2_body(mut r: std.bytes.Reader) -> ConfChangeV2 fails { CodecError } {
+    let transition: ConfChangeTransition = conf_change_transition_from_u64(read_varint(mut r)?)?
+    let count: u64 = read_count(mut r, 2u64)?
+    let changes: Vec<ConfChangeSingle> = Vec.with_capacity<ConfChangeSingle>(count)
+    for _ in 0u64..count {
+        let ct: ConfChangeType = conf_change_type_from_u64(read_varint(mut r)?)?
+        let nid: u64 = read_varint(mut r)?
+        changes.push(ConfChangeSingle { change_type: ct, node_id: nid })
+    }
+    let context: Vec<u8> = read_bytes(mut r)?
+    ConfChangeV2 {
+        transition,
+        changes: move changes,
+        context: move context,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Top-Level Encoders & Decoders
+// ---------------------------------------------------------------------------
+
+/// Encodes a single `Entry` into deterministic binary bytes.
+pub fn encode_entry(e: Entry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(e.approx_size() + 8u64)
+    write_header(mut out, TAG_ENTRY)
+    write_entry_body(mut out, e)
+    out
+}
+
+/// Decodes a single `Entry` from binary bytes.
+pub fn decode_entry(bytes: [u8]) -> Entry fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_ENTRY)?
+    let e: Entry = read_entry_body(mut r)?
+    check_eof(r)?
+    e
+}
+
+/// Encodes a `HardState` into deterministic binary bytes.
+pub fn encode_hard_state(hs: HardState) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    write_header(mut out, TAG_HARD_STATE)
+    write_hard_state_body(mut out, hs)
+    out
+}
+
+/// Decodes a `HardState` from binary bytes.
+pub fn decode_hard_state(bytes: [u8]) -> HardState fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_HARD_STATE)?
+    let hs: HardState = read_hard_state_body(mut r)?
+    check_eof(r)?
+    hs
+}
+
+/// Encodes a `ConfState` into deterministic binary bytes.
+pub fn encode_conf_state(cs: ConfState) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    write_header(mut out, TAG_CONF_STATE)
+    write_conf_state_body(mut out, cs)
+    out
+}
+
+/// Decodes a `ConfState` from binary bytes.
+pub fn decode_conf_state(bytes: [u8]) -> ConfState fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_CONF_STATE)?
+    let cs: ConfState = read_conf_state_body(mut r)?
+    check_eof(r)?
+    cs
+}
+
+/// Encodes a `Snapshot` into deterministic binary bytes.
+pub fn encode_snapshot(snap: Snapshot) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(snap.data.len() + 64u64)
+    write_header(mut out, TAG_SNAPSHOT)
+    write_snapshot_body(mut out, snap)
+    out
+}
+
+/// Decodes a `Snapshot` from binary bytes.
+pub fn decode_snapshot(bytes: [u8]) -> Snapshot fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_SNAPSHOT)?
+    let snap: Snapshot = read_snapshot_body(mut r)?
+    check_eof(r)?
+    snap
+}
+
+/// Encodes a V1 `ConfChange` into deterministic binary bytes.
+pub fn encode_conf_change(cc: ConfChange) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(cc.context.len() + 32u64)
+    write_header(mut out, TAG_CONF_CHANGE)
+    write_conf_change_body(mut out, cc)
+    out
+}
+
+/// Decodes a V1 `ConfChange` from binary bytes.
+pub fn decode_conf_change(bytes: [u8]) -> ConfChange fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_CONF_CHANGE)?
+    let cc: ConfChange = read_conf_change_body(mut r)?
+    check_eof(r)?
+    cc
+}
+
+/// Encodes a V2 `ConfChangeV2` into deterministic binary bytes.
+pub fn encode_conf_change_v2(cc: ConfChangeV2) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(cc.context.len() + cc.changes.len() * 4u64 + 16u64)
+    write_header(mut out, TAG_CONF_CHANGE_V2)
+    write_conf_change_v2_body(mut out, cc)
+    out
+}
+
+/// Decodes a V2 `ConfChangeV2` from binary bytes.
+/// Note: empty slice `[]` decodes as an empty `ConfChangeV2` (used by `auto_leave` joint transitions).
+pub fn decode_conf_change_v2(bytes: [u8]) -> ConfChangeV2 fails { CodecError } {
+    if bytes.len == 0u64 {
+        return ConfChangeV2.empty()
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_CONF_CHANGE_V2)?
+    let cc: ConfChangeV2 = read_conf_change_v2_body(mut r)?
+    check_eof(r)?
+    cc
+}
+
+/// Encodes a Raft `Message` into deterministic binary bytes for transport over any network/queue.
+pub fn encode_message(m: Message) -> Vec<u8> {
+    let est: u64 = 64u64 + m.context.len() + m.snapshot.data.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(est)
+    write_header(mut out, TAG_MESSAGE)
+    write_varint(mut out, msg_type_to_u64(m.msg_type))
+    write_varint(mut out, m.to)
+    write_varint(mut out, m.from)
+    write_varint(mut out, m.term)
+    write_varint(mut out, m.log_term)
+    write_varint(mut out, m.index)
+    write_varint(mut out, m.entries.len())
+    for i in 0u64..m.entries.len() {
+        write_entry_body(mut out, m.entries[i])
+    }
+    write_varint(mut out, m.commit)
+    write_varint(mut out, m.commit_term)
+    let has_snap: bool = !m.snapshot.is_empty() || !m.snapshot.data.is_empty() || !m.snapshot.metadata.conf_state.is_empty()
+    write_bool(mut out, has_snap)
+    if has_snap {
+        write_snapshot_body(mut out, m.snapshot)
+    }
+    write_varint(mut out, m.request_snapshot)
+    write_bool(mut out, m.reject)
+    write_varint(mut out, m.reject_hint)
+    write_bytes(mut out, m.context.view_of())
+    write_varint(mut out, zigzag_encode_i64(m.priority))
+    out
+}
+
+/// Decodes a Raft `Message` from binary bytes.
+pub fn decode_message(bytes: [u8]) -> Message fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_MESSAGE)?
+    let msg_type: MessageType = msg_type_from_u64(read_varint(mut r)?)?
+    let to: u64 = read_varint(mut r)?
+    let from: u64 = read_varint(mut r)?
+    let term: u64 = read_varint(mut r)?
+    let log_term: u64 = read_varint(mut r)?
+    let index: u64 = read_varint(mut r)?
+    let ent_count: u64 = read_count(mut r, 5u64)?
+    let entries: Vec<Entry> = Vec.with_capacity<Entry>(ent_count)
+    for _ in 0u64..ent_count {
+        entries.push(read_entry_body(mut r)?)
+    }
+    let commit: u64 = read_varint(mut r)?
+    let commit_term: u64 = read_varint(mut r)?
+    let has_snap: bool = read_bool(mut r)?
+    let snapshot: Snapshot = if has_snap {
+        read_snapshot_body(mut r)?
+    } else {
+        Snapshot.empty()
+    }
+    let request_snapshot: u64 = read_varint(mut r)?
+    let reject: bool = read_bool(mut r)?
+    let reject_hint: u64 = read_varint(mut r)?
+    let context: Vec<u8> = read_bytes(mut r)?
+    let priority: i64 = zigzag_decode_i64(read_varint(mut r)?)
+    check_eof(r)?
+    Message {
+        msg_type,
+        to,
+        from,
+        term,
+        log_term,
+        index,
+        entries: move entries,
+        commit,
+        commit_term,
+        snapshot: move snapshot,
+        request_snapshot,
+        reject,
+        reject_hint,
+        context: move context,
+        priority,
+    }
+}

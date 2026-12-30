@@ -1,0 +1,211 @@
+/// Deterministic chaos property tests using `std.Tape` verifying all 5 fundamental
+/// Raft safety invariants (Election Safety, Log Matching, Leader Completeness,
+/// State Machine Safety, Monotonic Commit/Apply) under drops, delays, reordering,
+/// duplicates, network partitions, and crash/restarts.
+namespace raft
+
+test "tape chaos 3-node cluster drops delays duplicates and partitions" (seed: u64, mut t: std.Tape) {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(seed))?
+    let prop_seq: u64 = 0u64
+
+    // Phase 1: 90 ticks of continuous network chaos + random partitions + client proposals
+    for step in 0u64..90u64 {
+        // Periodically inject or heal a single-node partition
+        if step == 20u64 || step == 55u64 {
+            let victim: u64 = t.pick(3u64) + 1u64
+            c.isolate(victim)
+        } else if step == 38u64 || step == 72u64 {
+            c.heal()
+        }
+
+        // Propose to current leader (or a random node to exercise forwarding)
+        if t.pick(4u64) == 0u64 {
+            let target: u64 = match c.leader_id() {
+                .Some(lid) => if t.bool() { lid } else { t.pick(3u64) + 1u64 },
+                .None => t.pick(3u64) + 1u64,
+            }
+            prop_seq += 1u64
+            let _res: Result<(), RaftError> = try c.propose(target, std.bytes.of_str("p-$prop_seq"))
+        }
+
+        c.step_faulty_tick(mut t, 15u64, 10u64, 3u64)?
+    }
+
+    // Phase 2: Heal all partitions and confirm liveness + full convergence + all 5 invariants
+    c.heal()
+    let healed_leader: u64 = 0u64
+    for _ in 0u64..80u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+        match c.leader_id() {
+            .Some(lid) => {
+                healed_leader = lid
+                break
+            }
+            .None => {}
+        }
+    }
+    assert healed_leader != 0u64
+
+    // Post-heal proposal MUST commit and replicate across all 3 nodes
+    c.propose(healed_leader, std.bytes.of_str("final-liveness-check"))?
+    for _ in 0u64..15u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    let l_idx: u64 = c.node_index(healed_leader) ?? 0u64
+    let final_commit: u64 = c.nodes[l_idx].node.raft.raft_log.committed
+    assert final_commit >= 1u64
+    for i in 0u64..3u64 {
+        assert c.nodes[i].node.raft.raft_log.committed == final_commit
+        assert c.nodes[i].applied_log == c.nodes[l_idx].applied_log
+    }
+}
+
+test "tape chaos 5-node cluster crashes restarts and asymmetric partitions" (seed: u64, mut t: std.Tape) {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64, 4u64, 5u64], SimOptions.hardened(seed ^ 0x55AAu64))?
+    let crashed_a: u64 = 0u64
+    let crashed_b: u64 = 0u64
+    let prop_seq: u64 = 0u64
+
+    for step in 0u64..100u64 {
+        if step == 25u64 {
+            // Crash up to 2 minority nodes (leaving quorum of 3 alive)
+            crashed_a = t.pick(5u64) + 1u64
+            c.crash_node(crashed_a)
+        } else if step == 40u64 {
+            let pick2: u64 = t.pick(5u64) + 1u64
+            if pick2 != crashed_a {
+                crashed_b = pick2
+                c.crash_node(crashed_b)
+            }
+        } else if step == 58u64 {
+            // Restart first crashed node strictly from persisted MemStorage
+            if crashed_a != 0u64 {
+                c.restart_node(crashed_a)?
+                crashed_a = 0u64
+            }
+        } else if step == 70u64 {
+            // Inject asymmetric link drop between two random nodes
+            let u: u64 = t.pick(5u64) + 1u64
+            let v: u64 = t.pick(5u64) + 1u64
+            if u != v {
+                c.block_link(u, v)
+            }
+        } else if step == 82u64 {
+            // Restart second crashed node & heal links
+            if crashed_b != 0u64 {
+                c.restart_node(crashed_b)?
+                crashed_b = 0u64
+            }
+            c.heal()
+        }
+
+        if t.pick(4u64) == 0u64 {
+            match c.leader_id() {
+                .Some(lid) => {
+                    prop_seq += 1u64
+                    let _res: Result<(), RaftError> = try c.propose(lid, std.bytes.of_str("v5-$prop_seq"))
+                }
+                .None => {}
+            }
+        }
+
+        c.step_faulty_tick(mut t, 12u64, 8u64, 2u64)?
+    }
+
+    // Ensure all nodes restarted and healed, then confirm full liveness & convergence
+    if crashed_a != 0u64 {
+        c.restart_node(crashed_a)?
+    }
+    if crashed_b != 0u64 {
+        c.restart_node(crashed_b)?
+    }
+    c.heal()
+
+    let lid: u64 = 0u64
+    for _ in 0u64..90u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+        match c.leader_id() {
+            .Some(id) => {
+                lid = id
+                break
+            }
+            .None => {}
+        }
+    }
+    assert lid != 0u64
+
+    c.propose(lid, std.bytes.of_str("converged-5"))?
+    for _ in 0u64..20u64 {
+        c.tick_all()
+        c.step_until_idle(30u64)
+        c.verify_invariants()?
+    }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let final_commit: u64 = c.nodes[l_idx].node.raft.raft_log.committed
+    assert final_commit >= 1u64
+    for i in 0u64..5u64 {
+        assert c.nodes[i].node.raft.raft_log.committed == final_commit
+        assert c.nodes[i].applied_log == c.nodes[l_idx].applied_log
+    }
+}
+
+test "tape chaos 3-node cluster standard raft without pre_vote" (seed: u64, mut t: std.Tape) {
+    let opts: SimOptions = SimOptions {
+        pre_vote: false,
+        check_quorum: false,
+        base_seed: seed ^ 0xCAFEu64,
+    }
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], opts)?
+    let seq: u64 = 0u64
+
+    for step in 0u64..75u64 {
+        if step == 22u64 {
+            let v: u64 = t.pick(3u64) + 1u64
+            c.isolate(v)
+        } else if step == 45u64 {
+            c.heal()
+        }
+        if t.pick(3u64) == 0u64 {
+            match c.leader_id() {
+                .Some(lid) => {
+                    seq += 1u64
+                    let _res: Result<(), RaftError> = try c.propose(lid, std.bytes.of_str("std-$seq"))
+                }
+                .None => {}
+            }
+        }
+        c.step_faulty_tick(mut t, 15u64, 10u64, 2u64)?
+    }
+
+    c.heal()
+    let lid: u64 = 0u64
+    for _ in 0u64..80u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+        match c.leader_id() {
+            .Some(id) => {
+                lid = id
+                break
+            }
+            .None => {}
+        }
+    }
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("std-done"))?
+    for _ in 0u64..15u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    for i in 0u64..3u64 {
+        assert c.nodes[i].applied_log == c.nodes[l_idx].applied_log
+    }
+}

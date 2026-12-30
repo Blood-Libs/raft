@@ -1,0 +1,386 @@
+/// Ergonomic Sans-I/O `RawNode<S>` API (`tikv/raft-rs` `src/raw_node.rs` design).
+///
+/// Drives `Raft<S>` through the explicit `tick` / `step` / `propose` / `has_ready` / `ready` /
+/// `advance` loop without any hidden I/O, threads, or clocks.
+namespace raft
+
+/// Point-in-time status snapshot of a `RawNode`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Status {
+    pub id: u64,
+    pub hs: HardState,
+    pub ss: SoftState,
+    pub applied: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct ReadyRecord {
+    number: u64,
+    last_entry: Option<(u64, u64)>,
+    snapshot: Option<(u64, u64)>,
+}
+
+/// Thread-local Sans-I/O Raft node driver wrapping `Raft<S>`.
+pub struct RawNode<S> {
+    pub raft: Raft<S>,
+    priv prev_ss: SoftState,
+    priv prev_hs: HardState,
+    priv max_number: u64,
+    priv records: Vec<ReadyRecord>,
+    priv commit_since_index: u64,
+}
+
+/// Creates a new `RawNode<S>` from `cfg` and durable `store`.
+pub fn RawNode.new<S: Storage>(cfg: Config, move store: S) -> RawNode<S> fails { RaftError } {
+    let applied_init: u64 = cfg.applied
+    let r: Raft<S> = Raft.new(cfg, move store)?
+    let prev_hs: HardState = r.hard_state()
+    let prev_ss: SoftState = r.soft_state()
+    RawNode<S> {
+        raft: move r,
+        prev_ss,
+        prev_hs,
+        max_number: 0u64,
+        records: Vec.new<ReadyRecord>(),
+        commit_since_index: applied_init,
+    }
+}
+
+/// Advances the internal logical clock by one tick.
+@inline
+pub fn RawNode.tick<S: Storage>(mut rn: RawNode<S>) -> bool {
+    rn.raft.tick()
+}
+
+/// Triggers an election (or pre-election if `Config.pre_vote` is enabled).
+pub fn RawNode.campaign<S: Storage>(mut rn: RawNode<S>) fails { RaftError } {
+    let m: Message = Message.new(MessageType.Hup)
+    rn.raft.step(move m)?
+}
+
+/// Proposes application data with optional opaque context to be replicated in the Raft log.
+pub fn RawNode.propose<S: Storage>(mut rn: RawNode<S>, move context: Vec<u8>, move data: Vec<u8>) fails { RaftError } {
+    let m: Message = Message.new(MessageType.Propose)
+    m.from = rn.raft.id
+    let e: Entry = Entry.with_context(EntryType.Normal, 0u64, 0u64, move data, move context)
+    m.entries.push(move e)
+    rn.raft.step(move m)?
+}
+
+/// Proposes a V1 `ConfChange` membership mutation.
+pub fn RawNode.propose_conf_change<S: Storage>(
+    mut rn: RawNode<S>,
+    move context: Vec<u8>,
+    cc: ConfChange,
+) fails { RaftError } {
+    let data: Vec<u8> = encode_conf_change(cc)
+    let m: Message = Message.new(MessageType.Propose)
+    m.from = rn.raft.id
+    let e: Entry = Entry.with_context(EntryType.ConfChange, 0u64, 0u64, move data, move context)
+    m.entries.push(move e)
+    rn.raft.step(move m)?
+}
+
+/// Proposes a V2 `ConfChangeV2` (simple or Joint Consensus) membership mutation.
+pub fn RawNode.propose_conf_change_v2<S: Storage>(
+    mut rn: RawNode<S>,
+    move context: Vec<u8>,
+    cc: ConfChangeV2,
+) fails { RaftError } {
+    let data: Vec<u8> = encode_conf_change_v2(cc)
+    let m: Message = Message.new(MessageType.Propose)
+    m.from = rn.raft.id
+    let e: Entry = Entry.with_context(EntryType.ConfChangeV2, 0u64, 0u64, move data, move context)
+    m.entries.push(move e)
+    rn.raft.step(move m)?
+}
+
+/// Applies a committed V1 `ConfChange` to the local node's membership configuration.
+pub fn RawNode.apply_conf_change<S: Storage>(mut rn: RawNode<S>, cc: ConfChange) -> ConfState fails { RaftError } {
+    rn.raft.apply_conf_change(cc.into_v2())?
+}
+
+/// Applies a committed V2 `ConfChangeV2` to the local node's membership configuration.
+pub fn RawNode.apply_conf_change_v2<S: Storage>(mut rn: RawNode<S>, cc: ConfChangeV2) -> ConfState fails { RaftError } {
+    rn.raft.apply_conf_change(cc)?
+}
+
+/// Feeds a network message into the Raft state machine.
+/// Rejects local messages with `RaftError.StepLocalMsg` and response messages from
+/// unknown peers with `RaftError.StepPeerNotFound`.
+pub fn RawNode.step<S: Storage>(mut rn: RawNode<S>, move m: Message) fails { RaftError } {
+    if is_local_msg(m.msg_type) {
+        fail RaftError.StepLocalMsg
+    }
+    if rn.raft.prs.contains(m.from) || !is_response_msg(m.msg_type) {
+        rn.raft.step(move m)?
+        return
+    }
+    fail RaftError.StepPeerNotFound
+}
+
+/// Initiates a linearizable `ReadIndex` query tagged with opaque request context `rctx`.
+pub fn RawNode.read_index<S: Storage>(mut rn: RawNode<S>, move rctx: Vec<u8>) {
+    let m: Message = Message.new(MessageType.ReadIndex)
+    let e: Entry = Entry.normal(0u64, 0u64, move rctx)
+    m.entries.push(move e)
+    let _res: Result<(), RaftError> = try rn.raft.step(move m)
+}
+
+/// Broadcasts heartbeats immediately if this node is the leader.
+@inline
+pub fn RawNode.ping<S: Storage>(mut rn: RawNode<S>) {
+    rn.raft.ping()
+}
+
+/// Reports that the last send to peer `id` failed, downgrading `Replicate` -> `Probe`.
+pub fn RawNode.report_unreachable<S: Storage>(mut rn: RawNode<S>, id: u64) {
+    let m: Message = Message.new(MessageType.Unreachable)
+    m.from = id
+    let _res: Result<(), RaftError> = try rn.raft.step(move m)
+}
+
+/// Reports whether a previously sent snapshot to peer `id` succeeded or failed.
+pub fn RawNode.report_snapshot<S: Storage>(mut rn: RawNode<S>, id: u64, status: SnapshotStatus) {
+    let m: Message = Message.new(MessageType.SnapStatus)
+    m.from = id
+    m.reject = status == SnapshotStatus.Failure
+    let _res: Result<(), RaftError> = try rn.raft.step(move m)
+}
+
+/// Requests a snapshot from the leader (follower-only).
+pub fn RawNode.request_snapshot<S: Storage>(mut rn: RawNode<S>) fails { RaftError } {
+    rn.raft.request_snapshot()?
+}
+
+/// Requests leadership transfer to `transferee`.
+pub fn RawNode.transfer_leader<S: Storage>(mut rn: RawNode<S>, transferee: u64) {
+    let m: Message = Message.new(MessageType.TransferLeader)
+    m.from = transferee
+    let _res: Result<(), RaftError> = try rn.raft.step(move m)
+}
+
+/// Returns a `Status` summary of the node.
+pub fn RawNode.status<S: Storage>(rn: RawNode<S>) -> Status {
+    Status {
+        id: rn.raft.id,
+        hs: rn.raft.hard_state(),
+        ss: rn.raft.soft_state(),
+        applied: rn.raft.raft_log.applied,
+    }
+}
+
+/// Returns `true` if there is any pending persistence, apply, read-state, or network work.
+pub fn RawNode.has_ready<S: Storage>(rn: RawNode<S>) -> bool {
+    if !rn.raft.msgs.is_empty() {
+        return true
+    }
+    if rn.raft.soft_state() != rn.prev_ss {
+        return true
+    }
+    if rn.raft.hard_state() != rn.prev_hs {
+        return true
+    }
+    if !rn.raft.read_states.is_empty() {
+        return true
+    }
+    if !rn.raft.raft_log.unstable_entries().is_empty() {
+        return true
+    }
+    match rn.raft.raft_log.unstable.snapshot {
+        .Some(snap) => {
+            if !snap.is_empty() {
+                return true
+            }
+        }
+        .None => {}
+    }
+    rn.raft.raft_log.has_next_entries_since(rn.commit_since_index)
+}
+
+priv fn RawNode.gen_light_ready<S: Storage>(mut rn: RawNode<S>) -> LightReady {
+    let lr: LightReady = LightReady.empty()
+    lr.committed_entries = rn.raft.raft_log.next_entries_since(
+        rn.commit_since_index,
+        rn.raft.max_committed_size_per_ready,
+    )
+    rn.raft.reduce_uncommitted_size(lr.committed_entries.view_of())
+    if !lr.committed_entries.is_empty() {
+        rn.commit_since_index = lr.committed_entries[lr.committed_entries.len() - 1u64].index
+    }
+    if !rn.raft.msgs.is_empty() {
+        lr.messages = std.mem.take(mut rn.raft.msgs)
+    }
+    lr
+}
+
+/// Collects all pending persistence, state-machine apply, read-state, and network work.
+pub fn RawNode.ready<S: Storage>(mut rn: RawNode<S>) -> Ready {
+    rn.max_number += 1u64
+    let num: u64 = rn.max_number
+    let rd: Ready = Ready.empty(num)
+    let rec: ReadyRecord = ReadyRecord {
+        number: num,
+        last_entry: Option.None,
+        snapshot: Option.None,
+    }
+
+    if rn.prev_ss.raft_state != StateRole.Leader && rn.raft.state == StateRole.Leader {
+        rn.records.clear()
+    }
+
+    let ss: SoftState = rn.raft.soft_state()
+    if ss != rn.prev_ss {
+        rd.ss = Option.Some(ss)
+    }
+    let hs: HardState = rn.raft.hard_state()
+    if hs != rn.prev_hs {
+        if hs.vote != rn.prev_hs.vote || hs.term != rn.prev_hs.term {
+            rd.must_sync = true
+        }
+        rd.hs = Option.Some(hs)
+    }
+
+    if !rn.raft.read_states.is_empty() {
+        rd.read_states = std.mem.take(mut rn.raft.read_states)
+    }
+
+    match rn.raft.raft_log.unstable_snapshot() {
+        .Some(snap) => {
+            let sidx: u64 = snap.metadata.index
+            let sterm: u64 = snap.metadata.term
+            rd.snapshot = move snap
+            if sidx > rn.commit_since_index {
+                rn.commit_since_index = sidx
+            }
+            rec.snapshot = Option.Some((sidx, sterm))
+            rd.must_sync = true
+        }
+        .None => {}
+    }
+
+    let uents: [Entry] = rn.raft.raft_log.unstable_entries()
+    if uents.len > 0u64 {
+        let cloned: Vec<Entry> = Vec.with_capacity<Entry>(uents.len)
+        for i in 0u64..uents.len {
+            cloned.push(uents[i].clone())
+        }
+        let last_e_idx: u64 = cloned[cloned.len() - 1u64].index
+        let last_e_term: u64 = cloned[cloned.len() - 1u64].term
+        rd.entries = move cloned
+        rd.must_sync = true
+        rec.last_entry = Option.Some((last_e_idx, last_e_term))
+    }
+
+    rd.is_persisted_msg = rn.raft.state != StateRole.Leader
+    rd.light = rn.gen_light_ready()
+    rn.records.push(rec)
+    rd
+}
+
+priv fn RawNode.commit_ready<S: Storage>(mut rn: RawNode<S>, move rd: Ready) {
+    match rd.ss {
+        .Some(ss) => rn.prev_ss = ss,
+        .None => {}
+    }
+    match rd.hs {
+        .Some(hs) => rn.prev_hs = hs,
+        .None => {}
+    }
+    if !rn.records.is_empty() {
+        let rec: ReadyRecord = rn.records[rn.records.len() - 1u64]
+        if rec.number == rd.number {
+            match rec.snapshot {
+                .Some(s) => rn.raft.raft_log.stable_snap(s.0),
+                .None => {}
+            }
+            match rec.last_entry {
+                .Some(e) => rn.raft.raft_log.stable_entries(e.0, e.1),
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Notifies `RawNode` that all readies up to `number` have been durably persisted in `Storage`.
+pub fn RawNode.on_persist_ready<S: Storage>(mut rn: RawNode<S>, number: u64) {
+    let last_idx: u64 = 0u64
+    let last_term: u64 = 0u64
+    let snap_idx: u64 = 0u64
+    let drop_count: u64 = 0u64
+    for i in 0u64..rn.records.len() {
+        let rec: ReadyRecord = rn.records[i]
+        if rec.number > number {
+            break
+        }
+        drop_count += 1u64
+        match rec.snapshot {
+            .Some(s) => {
+                snap_idx = s.0
+                last_idx = 0u64
+                last_term = 0u64
+            }
+            .None => {}
+        }
+        match rec.last_entry {
+            .Some(e) => {
+                last_idx = e.0
+                last_term = e.1
+            }
+            .None => {}
+        }
+    }
+    if drop_count > 0u64 {
+        rn.records.drop_front(drop_count)
+    }
+    if snap_idx != 0u64 {
+        rn.raft.on_persist_snap(snap_idx)
+    }
+    if last_idx != 0u64 {
+        rn.raft.on_persist_entries(last_idx, last_term)
+    }
+}
+
+/// Marks `rd` persisted and returns the resulting `LightReady` (committed entries + follow-up messages).
+pub fn RawNode.advance_append<S: Storage>(mut rn: RawNode<S>, move rd: Ready) -> LightReady {
+    rn.commit_ready(move rd)
+    let max_n: u64 = rn.max_number
+    rn.on_persist_ready(max_n)
+    let lr: LightReady = rn.gen_light_ready()
+    let hs: HardState = rn.raft.hard_state()
+    if hs.commit > rn.prev_hs.commit {
+        lr.commit_index = Option.Some(hs.commit)
+        rn.prev_hs.commit = hs.commit
+    } else {
+        lr.commit_index = Option.None
+    }
+    lr
+}
+
+/// Marks `rd` as stabled asynchronously without advancing `persisted` yet;
+/// caller must subsequently invoke `on_persist_ready(rd.number)` once durable.
+pub fn RawNode.advance_append_async<S: Storage>(mut rn: RawNode<S>, move rd: Ready) {
+    rn.commit_ready(move rd)
+}
+
+/// Advances `applied` to the last committed entry handed out by `ready()` / `advance_append()`.
+@inline
+pub fn RawNode.advance_apply<S: Storage>(mut rn: RawNode<S>) {
+    let idx: u64 = rn.commit_since_index
+    rn.raft.commit_apply(idx)
+}
+
+/// Advances `applied` explicitly to `applied`.
+@inline
+pub fn RawNode.advance_apply_to<S: Storage>(mut rn: RawNode<S>, applied: u64) {
+    rn.raft.commit_apply(applied)
+}
+
+/// Full synchronous advance: marks `rd` persisted, advances `applied` to the entries delivered
+/// in `rd`, and returns the follow-up `LightReady`.
+pub fn RawNode.advance<S: Storage>(mut rn: RawNode<S>, move rd: Ready) -> LightReady {
+    let applied: u64 = rn.commit_since_index
+    let lr: LightReady = rn.advance_append(move rd)
+    rn.advance_apply_to(applied)
+    lr
+}

@@ -1,0 +1,147 @@
+# `raft` — Sans-I/O Distributed Consensus Engine for Blood
+
+[![Blood v0.0.26](https://img.shields.io/badge/blood-v0.0.26-crimson)](https://github.com/anomalyco/blood)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+Pure Blood (`v0.0.26`) implementation of the **Raft** distributed consensus algorithm, modeled faithfully on the Sans-I/O architecture of [`tikv/raft-rs`](https://github.com/tikv/raft-rs) / `etcd/raft`.
+
+- **100% Pure & Portable:** `caps: []`, **0 `unsafe`**, **0 external dependencies** (only `std`). Compiles natively via LLVM and freestanding `wasm32-unknown-unknown`.
+- **100% Sans-I/O & Deterministic:** Zero OS clocks, zero OS entropy, zero threads or sockets. Time advances via explicit logical `tick()` calls and election jitter is generated per node from a deterministic SplitMix64 PRNG (`Config.rng_seed`).
+- **Performance-First Core:**
+  - Zero-heap-allocation majority & joint quorum `committed_index` calculation for clusters up to 16 voters (verified by `@budget(max_heap_allocs: 0)`), with O(N) quickselect fallback for larger clusters.
+  - Pre-allocated O(1) circular ring buffer (`Inflights`) for pipelined replication flow control.
+  - Strictly sorted peer/voter tables for deterministic message broadcast order and O(log N) lookup without hash randomization overhead.
+  - Fast-reject log conflict probing (`find_conflict_by_term`) reducing divergent log reconciliation from O(entries) to O(terms) round-trips.
+
+## Installation
+
+Add `raft` to your Blood package:
+
+```sh
+blood pkg add github:Blood-Libs/raft@v0.1.0
+```
+
+Or declare it in `package.blood`:
+
+```blood
+Package {
+    name: "my_cluster"
+    caps: []
+    deps: [
+        Dep {
+            name: "raft"
+            source: .Git { url: "https://github.com/Blood-Libs/raft.git", tag: "v0.1.0" }
+        }
+    ]
+}
+```
+
+## Quick Start (`RawNode`)
+
+```blood
+namespace example
+
+pub fn run_single_node() fails { raft.RaftError } {
+    // 1. Initialize storage with cluster voter membership.
+    let store: raft.MemStorage = raft.MemStorage.new_with_voters([1u64])
+    let cfg: raft.Config = raft.Config.new(1u64)
+    cfg.election_tick = 10u64
+    cfg.heartbeat_tick = 1u64
+    cfg.pre_vote = true
+    cfg.check_quorum = true
+
+    let rn: raft.RawNode<raft.MemStorage> = raft.RawNode.new(cfg, move store)?
+
+    // 2. Start an election (single-node cluster elects itself immediately).
+    rn.campaign()?
+
+    // 3. Drive the Sans-I/O Ready -> Persist -> Apply -> Advance loop.
+    if rn.has_ready() {
+        let rd: raft.Ready = rn.ready()
+        if !rd.entries.is_empty() {
+            rn.raft.raft_log.store.append(rd.entries.view_of())?
+        }
+        match rd.hs {
+            .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+            .None => {}
+        }
+        let lr: raft.LightReady = rn.advance(move rd)
+        let _applied: Vec<raft.Entry> = lr.take_committed_entries()
+        rn.advance_apply()
+    }
+
+    // 4. Propose commands and encode outbound RPCs with the deterministic binary codec.
+    rn.propose(Vec.new<u8>(), std.bytes.of_str("put key=value"))?
+    let rd2: raft.Ready = rn.ready()
+    let msgs: Vec<raft.Message> = rd2.take_messages()
+    for m in move msgs {
+        let wire: Vec<u8> = raft.encode_message(m)
+        let _decoded: raft.Message = try {
+            raft.decode_message(wire.view_of())?
+        } catch {
+            err => fail raft.RaftError.Codec { err }
+        }
+    }
+    let _lr2: raft.LightReady = rn.advance(move rd2)
+}
+```
+
+## Architecture & Module Map
+
+| File | Responsibility |
+|---|---|
+| `types.blood` | Protocol enums (`MessageType`, `StateRole`, `EntryType`, `ConfChangeType`, `ConfChangeTransition`, `ReadOnlyOption`, `SnapshotStatus`), `Entry`, `Message`, `Snapshot`, `HardState`, `SoftState`, `ConfState`, `ConfChange`/`ConfChangeV2`, `Ready`/`LightReady`, validated `Config`, and structured errors. |
+| `codec.blood` | Deterministic canonical LEB128 + ZigZag binary codec for `Message`, `Entry`, `Snapshot`, `HardState`, `ConfState`, `ConfChange`, and `ConfChangeV2` with anti-DoS bounds. |
+| `storage.blood` | Pure `Storage` trait and in-memory `MemStorage` (`append`, `compact`, `create_snapshot`, `apply_snapshot`, `set_hard_state`, `set_conf_state`). |
+| `raft_log.blood` | `Unstable` tail buffer and `RaftLog<S>` managing `committed`, `persisted`, and `applied` indices, `maybe_append`, `find_conflict`, `find_conflict_by_term`, `slice`, `is_up_to_date`, and `restore`. |
+| `tracker.blood` | Pre-allocated circular `Inflights`, `Progress`, `MajorityConfig`, `JointConfig` (zero-alloc `committed_index` for `<= 16` voters), `ProgressTracker`, Joint Consensus `Changer`, and `confchange_restore`. |
+| `read_only.blood` | `ReadOnly` (`Safe` heartbeat quorum & `LeaseBased`) and bounded deduplicated `PendingReadIndexMessages`. |
+| `raft.blood` | Core Sans-I/O `Raft<S>` state machine: elections, Pre-Vote, CheckQuorum & lease protection, replication & batching, Leader Transfer, snapshots, Joint Consensus `auto_leave`, and `ReadIndex`. |
+| `raw_node.blood` | Ergonomic `RawNode<S>` application driver (`ready`, `advance`, `advance_append`, `advance_append_async`, `on_persist_ready`, `advance_apply`). |
+| `sim.blood` | Deterministic in-memory `SimCluster` with fault injection (drops, delays/reordering, duplicates, partitions, crash/restart) and verifier for all 5 Raft safety invariants. |
+
+## Parity & Coverage vs. `tikv/raft-rs` (`b7a2521`)
+
+| Capability | Status | Notes |
+|---|---|---|
+| Core Raft state machine (`Follower`, `PreCandidate`, `Candidate`, `Leader`) | Implemented | 100% deterministic with per-node `Config.rng_seed` |
+| Pre-Vote (Raft PhD §9.6) | Implemented | Prevents partitioned nodes from bumping cluster term |
+| CheckQuorum & Follower Lease Protection | Implemented | Leader step-down on quorum loss; ignores disruptive votes in lease |
+| Leader Transfer (`TransferLeader` → `TimeoutNow`) | Implemented | Immediate election bypassing Pre-Vote & lease (`CampaignTransfer`); timeout abort |
+| Log Replication, Pipelining (`Inflights`) & Batching (`batch_append`) | Implemented | O(1) pre-allocated circular `Inflights`, `report_unreachable`, `HeartbeatResponse` unblock |
+| Fast-Reject Conflict Probing (`find_conflict_by_term`) | Implemented | Both follower-side and leader-side term-skipping backoff |
+| Snapshots (`MsgSnapshot`, `report_snapshot`, `request_snapshot`, `compact`) | Implemented | Full payload + `ConfState` transfer and recovery |
+| Single-Step `ConfChange` & Learners | Implemented | Add/remove voter, add non-voting learner, promote learner |
+| Joint Consensus `ConfChangeV2` (`Auto`, `Implicit`, `Explicit`, `learners_next`) | Implemented | Safe arbitrary multi-voter transitions + automatic `auto_leave` |
+| Linearizable `ReadIndex` (`Safe` & `LeaseBased`) + Postponed Remote Reads | Implemented | Bounded deduplicated queue until leader commits in current term |
+| `RawNode` Sync & Async Ready Lifecycle (`advance`, `advance_append_async`, `on_persist_ready`) | Implemented | Includes `must_sync` and separated `messages()` vs `persisted_messages()` |
+| Election Priority (`Config.priority`) | Implemented | Tie-breaker among equally up-to-date candidates |
+| Deterministic Binary Wire Codec | Implemented | Canonical LEB128 + ZigZag binary format (replaces Protobuf dependency) |
+| Deterministic Cluster Simulator + 5-Invariant Verifier | Implemented | Verified under `std.Tape` chaos property tests |
+| Commit Groups (`commit_group_id` / multi-AZ group commit) | Deferred (Phase 2) | Standard majority & joint quorums implemented |
+| Async Storage Fetch Callback (`on_entries_fetched` / `GetEntriesContext`) | Deferred (Phase 2) | `StorageError.LogTemporarilyUnavailable` handled cleanly without blocking |
+| Protobuf Wire Compatibility (`eraftpb`) | Deferred (Phase 2) | Self-contained deterministic binary codec used to maintain 0 external deps |
+
+## Verification
+
+Run all verification gates:
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+The test suite includes 34 test suites covering:
+- `MemStorage`, `Unstable`, and `RaftLog` boundaries & persistence invariants
+- `@budget(max_heap_allocs: 0)` zero-allocation proof on `JointConfig.committed_index`
+- Joint Consensus state machine (`enter_joint`, `leave_joint`, `learners_next`, `confchange_restore`)
+- Adversarial binary codec decoding & `std.Tape` message roundtrip fuzzing
+- Ported `tikv/raft-rs` protocol scenarios (Raft Paper Figure 8, Pre-Vote under partition, split-vote recovery, CheckQuorum, Leader Transfer, Snapshot installation, ReadIndex, flow control, async Ready)
+- 3-node and 5-node `std.Tape` chaos simulations verifying all 5 Raft invariants (Election Safety, Log Matching, Leader Completeness, State Machine Safety, Monotonic Commit/Apply) on every tick under drops, delays, duplicates, partitions, and crash/restarts.
+
+## Credits & License
+
+Derived from and inspired by [`tikv/raft-rs`](https://github.com/tikv/raft-rs) (commit `b7a2521ac2fb5a68fab382eb62145f29ae1f4163`) and `etcd/raft`. See [NOTICE.md](NOTICE.md) for full attributions.
+
+Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).

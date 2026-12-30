@@ -1,0 +1,1221 @@
+/// Replication progress tracking, pre-allocated O(1) circular `Inflights` window,
+/// majority & joint-consensus quorums (zero-allocation commit index calculation for clusters
+/// up to 16 voters, O(N) quickselect fallback above), and `Changer` membership transitions.
+namespace raft
+
+// ---------------------------------------------------------------------------
+// Sorted u64 Set Helpers (deterministic order, zero hash overhead for Raft clusters)
+// ---------------------------------------------------------------------------
+
+priv fn sorted_u64_find(xs: [u64], id: u64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = xs[mid]
+        if cur < id {
+            lo = mid + 1u64
+        } else if cur > id {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+pub fn sorted_u64_contains(xs: [u64], id: u64) -> bool {
+    sorted_u64_find(xs, id).0
+}
+
+pub fn sorted_u64_insert(mut xs: Vec<u64>, id: u64) -> bool {
+    let found: (bool, u64) = sorted_u64_find(xs.view_of(), id)
+    if found.0 {
+        return false
+    }
+    let _ok: Result<(), std.NotFound> = try xs.insert(found.1, id)
+    true
+}
+
+pub fn sorted_u64_remove(mut xs: Vec<u64>, id: u64) -> bool {
+    let found: (bool, u64) = sorted_u64_find(xs.view_of(), id)
+    if !found.0 {
+        return false
+    }
+    let _removed: Option<u64> = xs.try_remove(found.1)
+    true
+}
+
+/// Counts elements present in exactly one of the two sorted distinct slices (`|A Δ B|`).
+priv fn sorted_u64_sym_diff_count(a: [u64], b: [u64]) -> u64 {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let diff: u64 = 0u64
+    while i < a.len && j < b.len {
+        if a[i] < b[j] {
+            diff += 1u64
+            i += 1u64
+        } else if a[i] > b[j] {
+            diff += 1u64
+            j += 1u64
+        } else {
+            i += 1u64
+            j += 1u64
+        }
+    }
+    diff + (a.len - i) + (b.len - j)
+}
+
+// ---------------------------------------------------------------------------
+// ProgressState & O(1) Circular Inflights Window
+// ---------------------------------------------------------------------------
+
+/// Replication state of a follower/learner as tracked by the leader.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ProgressState {
+    /// Probing match index with at most one in-flight AppendEntries per heartbeat.
+    Probe,
+    /// Optimistically pipelining AppendEntries bounded by `Inflights`.
+    Replicate,
+    /// Waiting for an in-flight snapshot transfer to finish or fail.
+    Snapshot,
+}
+
+impl std.Default for ProgressState {
+    fn default() -> ProgressState {
+        ProgressState.Probe
+    }
+}
+
+/// Pre-allocated O(1) circular ring buffer tracking in-flight `AppendEntries` last-indices.
+@derive(std.Eq, std.Show)
+pub struct Inflights {
+    priv start: u64,
+    priv count: u64,
+    priv buffer: Vec<u64>,
+    priv cap: u64,
+    priv incoming_cap: Option<u64>,
+}
+
+/// Creates a pre-allocated circular `Inflights` buffer of capacity `cap`.
+pub fn Inflights.new(cap: u64) -> Inflights {
+    Inflights {
+        start: 0u64,
+        count: 0u64,
+        buffer: if cap > 0u64 { Vec.filled<u64>(cap, 0u64) } else { Vec.new<u64>() },
+        cap,
+        incoming_cap: Option.None,
+    }
+}
+
+/// Returns the number of currently in-flight messages.
+@inline
+pub fn Inflights.count(ins: Inflights) -> u64 {
+    ins.count
+}
+
+/// Returns the configured window capacity.
+@inline
+pub fn Inflights.cap(ins: Inflights) -> u64 {
+    ins.cap
+}
+
+/// Returns `true` if no further in-flight messages may be added.
+@inline
+pub fn Inflights.full(ins: Inflights) -> bool {
+    if ins.count >= ins.cap {
+        return true
+    }
+    match ins.incoming_cap {
+        .Some(c) => ins.count >= c,
+        .None => false,
+    }
+}
+
+/// Dynamically adjusts the in-flight window capacity (`0` pauses pipelining).
+pub fn Inflights.set_cap(mut ins: Inflights, incoming_cap: u64) {
+    if ins.cap == incoming_cap {
+        ins.incoming_cap = Option.None
+        return
+    }
+    if ins.cap < incoming_cap {
+        let new_buf: Vec<u64> = Vec.filled<u64>(incoming_cap, 0u64)
+        for i in 0u64..ins.count {
+            let src: u64 = (ins.start + i) % ins.cap
+            new_buf[i] = ins.buffer[src]
+        }
+        ins.buffer = move new_buf
+        ins.start = 0u64
+        ins.cap = incoming_cap
+        ins.incoming_cap = Option.None
+    } else if ins.count == 0u64 {
+        ins.cap = incoming_cap
+        ins.incoming_cap = Option.None
+        ins.start = 0u64
+        ins.buffer = if incoming_cap > 0u64 { Vec.filled<u64>(incoming_cap, 0u64) } else { Vec.new<u64>() }
+    } else {
+        ins.incoming_cap = Option.Some(incoming_cap)
+    }
+}
+
+/// Records an in-flight `Append` last-entry index in O(1) without heap allocation.
+pub fn Inflights.add(mut ins: Inflights, inflight: u64) {
+    if ins.full() || ins.cap == 0u64 {
+        return
+    }
+    if ins.buffer.len() < ins.cap {
+        ins.buffer = Vec.filled<u64>(ins.cap, 0u64)
+    }
+    let next: u64 = ins.start + ins.count
+    let slot: u64 = if next >= ins.cap { next - ins.cap } else { next }
+    ins.buffer[slot] = inflight
+    ins.count += 1u64
+}
+
+/// Frees all in-flight indices `<= to` from the head of the ring buffer.
+pub fn Inflights.free_to(mut ins: Inflights, to: u64) {
+    if ins.count == 0u64 || to < ins.buffer[ins.start] {
+        return
+    }
+    let freed: u64 = 0u64
+    let idx: u64 = ins.start
+    while freed < ins.count {
+        if to < ins.buffer[idx] {
+            break
+        }
+        idx += 1u64
+        if idx >= ins.cap {
+            idx -= ins.cap
+        }
+        freed += 1u64
+    }
+    ins.count -= freed
+    ins.start = idx
+    if ins.count == 0u64 {
+        ins.start = 0u64
+        match ins.incoming_cap {
+            .Some(next_cap) => {
+                ins.incoming_cap = Option.None
+                ins.cap = next_cap
+                ins.buffer = if next_cap > 0u64 { Vec.filled<u64>(next_cap, 0u64) } else { Vec.new<u64>() }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Frees the oldest in-flight entry (called on heartbeat response when full to prevent deadlock).
+@inline
+pub fn Inflights.free_first_one(mut ins: Inflights) {
+    if ins.count > 0u64 {
+        let first: u64 = ins.buffer[ins.start]
+        ins.free_to(first)
+    }
+}
+
+/// Resets the window to empty while preserving the pre-allocated ring buffer (or applying pending shrink).
+pub fn Inflights.reset(mut ins: Inflights) {
+    ins.count = 0u64
+    ins.start = 0u64
+    match ins.incoming_cap {
+        .Some(next_cap) => {
+            ins.incoming_cap = Option.None
+            ins.cap = next_cap
+            ins.buffer = if next_cap > 0u64 { Vec.filled<u64>(next_cap, 0u64) } else { Vec.new<u64>() }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress (`tracker/progress.rs`)
+// ---------------------------------------------------------------------------
+
+/// Leader's replication state for one peer (follower, learner, or itself).
+@derive(std.Eq, std.Show)
+pub struct Progress {
+    pub matched: u64,
+    pub next_idx: u64,
+    pub state: ProgressState,
+    pub paused: bool,
+    pub pending_snapshot: u64,
+    pub pending_request_snapshot: u64,
+    pub recent_active: bool,
+    pub ins: Inflights,
+    pub committed_index: u64,
+}
+
+/// Creates a `Progress` initialized in `Probe` state at `next_idx`.
+pub fn Progress.new(next_idx: u64, ins_size: u64) -> Progress {
+    Progress {
+        matched: 0u64,
+        next_idx,
+        state: ProgressState.Probe,
+        paused: false,
+        pending_snapshot: 0u64,
+        pending_request_snapshot: INVALID_INDEX,
+        recent_active: false,
+        ins: Inflights.new(ins_size),
+        committed_index: 0u64,
+    }
+}
+
+priv fn Progress.reset_state(mut p: Progress, state: ProgressState) {
+    p.paused = false
+    p.pending_snapshot = 0u64
+    p.state = state
+    p.ins.reset()
+}
+
+/// Resets replication progress for a fresh term at `next_idx`.
+pub fn Progress.reset(mut p: Progress, next_idx: u64) {
+    p.matched = 0u64
+    p.next_idx = next_idx
+    p.state = ProgressState.Probe
+    p.paused = false
+    p.pending_snapshot = 0u64
+    p.pending_request_snapshot = INVALID_INDEX
+    p.recent_active = false
+    p.ins.reset()
+}
+
+/// Transitions to `Probe` state, starting at `max(matched + 1, pending_snapshot + 1)` if leaving `Snapshot`.
+pub fn Progress.become_probe(mut p: Progress) {
+    if p.state == ProgressState.Snapshot {
+        let snap_idx: u64 = p.pending_snapshot
+        p.reset_state(ProgressState.Probe)
+        let m1: u64 = p.matched + 1u64
+        let s1: u64 = snap_idx + 1u64
+        p.next_idx = if m1 > s1 { m1 } else { s1 }
+    } else {
+        p.reset_state(ProgressState.Probe)
+        p.next_idx = p.matched + 1u64
+    }
+}
+
+/// Transitions to optimistic pipelining `Replicate` state.
+@inline
+pub fn Progress.become_replicate(mut p: Progress) {
+    p.reset_state(ProgressState.Replicate)
+    p.next_idx = p.matched + 1u64
+}
+
+/// Transitions to `Snapshot` state awaiting delivery of `snapshot_idx`.
+@inline
+pub fn Progress.become_snapshot(mut p: Progress, snapshot_idx: u64) {
+    p.reset_state(ProgressState.Snapshot)
+    p.pending_snapshot = snapshot_idx
+}
+
+/// Clears `pending_snapshot` after a failed snapshot transfer.
+@inline
+pub fn Progress.snapshot_failure(mut p: Progress) {
+    p.pending_snapshot = 0u64
+}
+
+/// Returns `true` when in `Snapshot` state and follower's `matched` has reached `pending_snapshot`.
+@inline
+pub fn Progress.is_snapshot_caught_up(p: Progress) -> bool {
+    p.state == ProgressState.Snapshot && p.matched >= p.pending_snapshot
+}
+
+/// Updates `matched` to `n` if `n > matched`, advancing `next_idx` and resuming probing.
+/// Returns `true` iff `matched` increased.
+pub fn Progress.maybe_update(mut p: Progress, n: u64) -> bool {
+    let updated: bool = p.matched < n
+    if updated {
+        p.matched = n
+        p.resume()
+    }
+    if p.next_idx < n + 1u64 {
+        p.next_idx = n + 1u64
+    }
+    updated
+}
+
+/// Records the follower's latest known commit index monotonically.
+@inline
+pub fn Progress.update_committed(mut p: Progress, committed_index: u64) {
+    if committed_index > p.committed_index {
+        p.committed_index = committed_index
+    }
+}
+
+/// Optimistically advances `next_idx` to `n + 1` during `Replicate` pipelining.
+@inline
+pub fn Progress.optimistic_update(mut p: Progress, n: u64) {
+    p.next_idx = n + 1u64
+}
+
+/// Backs off `next_idx` upon a follower `AppendResponse` rejection using `match_hint`
+/// (or records `pending_request_snapshot`). Returns `false` if the rejection is stale.
+pub fn Progress.maybe_decr_to(mut p: Progress, rejected: u64, match_hint: u64, request_snapshot: u64) -> bool {
+    if p.state == ProgressState.Replicate {
+        if rejected < p.matched || (rejected == p.matched && request_snapshot == INVALID_INDEX) {
+            return false
+        }
+        if request_snapshot == INVALID_INDEX {
+            p.next_idx = p.matched + 1u64
+        } else {
+            p.pending_request_snapshot = request_snapshot
+        }
+        return true
+    }
+    if (p.next_idx == 0u64 || p.next_idx - 1u64 != rejected) && request_snapshot == INVALID_INDEX {
+        return false
+    }
+    if request_snapshot == INVALID_INDEX {
+        let hint_next: u64 = match_hint.saturating_add(1u64)
+        let candidate: u64 = if rejected < hint_next { rejected } else { hint_next }
+        let floor: u64 = p.matched + 1u64
+        p.next_idx = if candidate < floor { floor } else { candidate }
+    } else if p.pending_request_snapshot == INVALID_INDEX {
+        p.pending_request_snapshot = request_snapshot
+    }
+    p.resume()
+    true
+}
+
+/// Returns `true` if replication messages to this peer are currently throttled/paused.
+@inline
+pub fn Progress.is_paused(p: Progress) -> bool {
+    match p.state {
+        ProgressState.Probe => p.paused,
+        ProgressState.Replicate => p.ins.full(),
+        ProgressState.Snapshot => true,
+    }
+}
+
+@inline
+pub fn Progress.resume(mut p: Progress) {
+    p.paused = false
+}
+
+@inline
+pub fn Progress.pause(mut p: Progress) {
+    p.paused = true
+}
+
+/// Updates flow-control state immediately after sending `Append` up to `last`.
+pub fn Progress.update_state(mut p: Progress, last: u64) {
+    match p.state {
+        ProgressState.Replicate => {
+            p.optimistic_update(last)
+            p.ins.add(last)
+        }
+        ProgressState.Probe => p.pause(),
+        ProgressState.Snapshot => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quorums: VoteResult, MajorityConfig, JointConfig
+// ---------------------------------------------------------------------------
+
+/// Election / quorum vote tally outcome.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum VoteResult {
+    /// Neither a winning quorum nor an insurmountable rejection count has been reached.
+    Pending,
+    /// A majority (or both joint majorities) rejected the vote.
+    Lost,
+    /// A majority (or both joint majorities) granted the vote.
+    Won,
+}
+
+/// Peer ID + Progress entry stored in ascending `id` order inside `ProgressTracker`.
+@derive(std.Eq, std.Show)
+pub struct PeerProgress {
+    pub id: u64,
+    pub progress: Progress,
+}
+
+/// Peer ID + vote boolean stored in ascending `id` order inside `ProgressTracker`.
+@derive(Copy, std.Eq, std.Show)
+pub struct VoteRecord {
+    pub id: u64,
+    pub granted: bool,
+}
+
+/// Single majority voter set stored as a strictly sorted, deduplicated `Vec<u64>`.
+@derive(std.Eq, std.Show)
+pub struct MajorityConfig {
+    priv voters: Vec<u64>,
+}
+
+/// Creates an empty `MajorityConfig`.
+pub fn MajorityConfig.empty() -> MajorityConfig {
+    MajorityConfig { voters: Vec.new<u64>() }
+}
+
+/// Creates a `MajorityConfig` from an arbitrary list of voter IDs (sorted & deduplicated).
+pub fn MajorityConfig.from_slice(ids: [u64]) -> MajorityConfig {
+    let m: MajorityConfig = MajorityConfig.empty()
+    for i in 0u64..ids.len {
+        let _ins: bool = sorted_u64_insert(mut m.voters, ids[i])
+    }
+    m
+}
+
+@inline
+pub fn MajorityConfig.len(m: MajorityConfig) -> u64 {
+    m.voters.len()
+}
+
+@inline
+pub fn MajorityConfig.is_empty(m: MajorityConfig) -> bool {
+    m.voters.is_empty()
+}
+
+@inline
+pub fn MajorityConfig.clear(mut m: MajorityConfig) {
+    m.voters.clear()
+}
+
+@inline
+pub fn MajorityConfig.contains(m: MajorityConfig, id: u64) -> bool {
+    sorted_u64_contains(m.voters.view_of(), id)
+}
+
+@inline
+pub fn MajorityConfig.insert(mut m: MajorityConfig, id: u64) -> bool {
+    sorted_u64_insert(mut m.voters, id)
+}
+
+@inline
+pub fn MajorityConfig.remove(mut m: MajorityConfig, id: u64) -> bool {
+    sorted_u64_remove(mut m.voters, id)
+}
+
+@inline
+pub fn MajorityConfig.ids_view(m: MajorityConfig) -> [u64] {
+    m.voters.view_of()
+}
+
+/// Looks up `matched` index for `voter_id` in sorted `prs` via binary search (`0` if absent).
+@inline
+priv fn lookup_matched(prs: [PeerProgress], voter_id: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = prs.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = prs[mid].id
+        if cur < voter_id {
+            lo = mid + 1u64
+        } else if cur > voter_id {
+            hi = mid
+        } else {
+            return prs[mid].progress.matched
+        }
+    }
+    0u64
+}
+
+/// In-place quickselect finding the `k`-th largest element (0-indexed descending) in O(N) average.
+priv fn select_kth_desc(mut arr: [u64], k: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = arr.len - 1u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let pivot: u64 = arr[mid]
+        let tmp_p: u64 = arr[mid]
+        arr[mid] = arr[hi]
+        arr[hi] = tmp_p
+        let store: u64 = lo
+        for i in lo..hi {
+            if arr[i] > pivot {
+                let t: u64 = arr[store]
+                arr[store] = arr[i]
+                arr[i] = t
+                store += 1u64
+            }
+        }
+        let t2: u64 = arr[store]
+        arr[store] = arr[hi]
+        arr[hi] = t2
+        if store == k {
+            return arr[store]
+        } else if k < store {
+            hi = store - 1u64
+        } else {
+            lo = store + 1u64
+        }
+    }
+    arr[lo]
+}
+
+/// Computes the maximal index replicated on a majority of `m.voters`.
+///
+/// Performance: ZERO heap allocations for clusters with `<= 16` voters (stack array + O(N) selection),
+/// and O(N) quickselect fallback for larger clusters. Empty majority config returns `u64.MAX` so
+/// half-populated joint quorums degenerate cleanly to the active half.
+pub fn MajorityConfig.committed_index(m: MajorityConfig, prs: [PeerProgress]) -> u64 {
+    let n: u64 = m.voters.len()
+    if n == 0u64 {
+        return std.u64.MAX
+    }
+    let q_idx: u64 = majority(n) - 1u64
+    if n <= 16u64 {
+        let stack: [u64; 16] = [0u64; 16]
+        for i in 0u64..n {
+            stack[i] = lookup_matched(prs, m.voters[i])
+        }
+        return select_kth_desc(mut stack[0u64..n], q_idx)
+    }
+    let buf: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        buf.push(lookup_matched(prs, m.voters[i]))
+    }
+    select_kth_desc(mut buf.slice_mut(0u64, n), q_idx)
+}
+
+/// Looks up a vote record in sorted `votes`.
+@inline
+priv fn lookup_vote(votes: [VoteRecord], voter_id: u64) -> Option<bool> {
+    let lo: u64 = 0u64
+    let hi: u64 = votes.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = votes[mid].id
+        if cur < voter_id {
+            lo = mid + 1u64
+        } else if cur > voter_id {
+            hi = mid
+        } else {
+            return Option.Some(votes[mid].granted)
+        }
+    }
+    Option.None
+}
+
+/// Evaluates `VoteResult` over `m.voters` given sorted `votes`.
+pub fn MajorityConfig.vote_result(m: MajorityConfig, votes: [VoteRecord]) -> VoteResult {
+    let n: u64 = m.voters.len()
+    if n == 0u64 {
+        return VoteResult.Won
+    }
+    let yes: u64 = 0u64
+    let missing: u64 = 0u64
+    for i in 0u64..n {
+        match lookup_vote(votes, m.voters[i]) {
+            .Some(true) => yes += 1u64,
+            .Some(false) => {}
+            .None => missing += 1u64,
+        }
+    }
+    let q: u64 = majority(n)
+    if yes >= q {
+        VoteResult.Won
+    } else if yes + missing >= q {
+        VoteResult.Pending
+    } else {
+        VoteResult.Lost
+    }
+}
+
+/// Returns `true` iff a strict majority of `m.voters` appears in sorted `acks`.
+pub fn MajorityConfig.has_quorum(m: MajorityConfig, acks: [u64]) -> bool {
+    let n: u64 = m.voters.len()
+    if n == 0u64 {
+        return true
+    }
+    let yes: u64 = 0u64
+    for i in 0u64..n {
+        if sorted_u64_contains(acks, m.voters[i]) {
+            yes += 1u64
+        }
+    }
+    yes >= majority(n)
+}
+
+/// Joint consensus quorum requiring agreement from both `incoming` and `outgoing` majorities
+/// (`outgoing` is empty during normal non-joint operation).
+@derive(std.Eq, std.Show)
+pub struct JointConfig {
+    pub incoming: MajorityConfig,
+    pub outgoing: MajorityConfig,
+}
+
+/// Creates a non-joint `JointConfig` with `voters` as `incoming`.
+pub fn JointConfig.new(move voters: MajorityConfig) -> JointConfig {
+    JointConfig {
+        incoming: move voters,
+        outgoing: MajorityConfig.empty(),
+    }
+}
+
+/// Creates an empty `JointConfig`.
+pub fn JointConfig.empty() -> JointConfig {
+    JointConfig {
+        incoming: MajorityConfig.empty(),
+        outgoing: MajorityConfig.empty(),
+    }
+}
+
+/// Returns `true` when in a joint consensus state (`outgoing` non-empty).
+@inline
+pub fn JointConfig.is_joint(jc: JointConfig) -> bool {
+    !jc.outgoing.is_empty()
+}
+
+/// Returns `true` iff there is exactly one voting member and no outgoing config.
+@inline
+pub fn JointConfig.is_singleton(jc: JointConfig) -> bool {
+    jc.outgoing.is_empty() && jc.incoming.len() == 1u64
+}
+
+/// Returns `true` iff `id` is a voter in either `incoming` or `outgoing`.
+@inline
+pub fn JointConfig.contains(jc: JointConfig, id: u64) -> bool {
+    jc.incoming.contains(id) || jc.outgoing.contains(id)
+}
+
+/// Clears both halves.
+pub fn JointConfig.clear(mut jc: JointConfig) {
+    jc.incoming.clear()
+    jc.outgoing.clear()
+}
+
+/// Returns the sorted union of voter IDs across `incoming` and `outgoing`.
+pub fn JointConfig.union_ids(jc: JointConfig) -> Vec<u64> {
+    let a: [u64] = jc.incoming.ids_view()
+    let b: [u64] = jc.outgoing.ids_view()
+    let out: Vec<u64> = Vec.with_capacity<u64>(a.len + b.len)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len && j < b.len {
+        if a[i] < b[j] {
+            out.push(a[i])
+            i += 1u64
+        } else if a[i] > b[j] {
+            out.push(b[j])
+            j += 1u64
+        } else {
+            out.push(a[i])
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < a.len {
+        out.push(a[i])
+        i += 1u64
+    }
+    while j < b.len {
+        out.push(b[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Returns the maximal jointly-committed index (`min(incoming, outgoing)`).
+pub fn JointConfig.committed_index(jc: JointConfig, prs: [PeerProgress]) -> u64 {
+    let i_idx: u64 = jc.incoming.committed_index(prs)
+    if jc.outgoing.is_empty() {
+        return i_idx
+    }
+    let o_idx: u64 = jc.outgoing.committed_index(prs)
+    if i_idx < o_idx { i_idx } else { o_idx }
+}
+
+/// Evaluates a joint vote: `Won` iff both win; `Lost` if either loses; else `Pending`.
+pub fn JointConfig.vote_result(jc: JointConfig, votes: [VoteRecord]) -> VoteResult {
+    let i: VoteResult = jc.incoming.vote_result(votes)
+    let o: VoteResult = jc.outgoing.vote_result(votes)
+    match (i, o) {
+        (VoteResult.Won, VoteResult.Won) => VoteResult.Won,
+        (VoteResult.Lost, _) | (_, VoteResult.Lost) => VoteResult.Lost,
+        _ => VoteResult.Pending,
+    }
+}
+
+/// Returns `true` iff sorted `acks` forms a quorum in both halves of the joint config.
+pub fn JointConfig.has_quorum(jc: JointConfig, acks: [u64]) -> bool {
+    jc.incoming.has_quorum(acks) && jc.outgoing.has_quorum(acks)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration & ProgressTracker (`tracker.rs`)
+// ---------------------------------------------------------------------------
+
+/// Cluster membership configuration tracked inside `ProgressTracker`.
+@derive(std.Eq, std.Show)
+pub struct Configuration {
+    pub voters: JointConfig,
+    /// Sorted distinct active learner IDs (always disjoint from `voters`).
+    pub learners: Vec<u64>,
+    /// Sorted distinct voters in `outgoing` staged to become learners upon `leave_joint`.
+    pub learners_next: Vec<u64>,
+    /// Whether Raft should automatically propose leaving the joint configuration once applied.
+    pub auto_leave: bool,
+}
+
+/// Creates an empty `Configuration`.
+pub fn Configuration.empty() -> Configuration {
+    Configuration {
+        voters: JointConfig.empty(),
+        learners: Vec.new<u64>(),
+        learners_next: Vec.new<u64>(),
+        auto_leave: false,
+    }
+}
+
+/// Converts this `Configuration` into a wire/storage `ConfState`.
+pub fn Configuration.to_conf_state(c: Configuration) -> ConfState {
+    let voters: Vec<u64> = Vec.with_capacity<u64>(c.voters.incoming.len())
+    let iv: [u64] = c.voters.incoming.ids_view()
+    for i in 0u64..iv.len {
+        voters.push(iv[i])
+    }
+    let outgoing: Vec<u64> = Vec.with_capacity<u64>(c.voters.outgoing.len())
+    let ov: [u64] = c.voters.outgoing.ids_view()
+    for i in 0u64..ov.len {
+        outgoing.push(ov[i])
+    }
+    ConfState {
+        voters: move voters,
+        learners: c.learners.clone(),
+        voters_outgoing: move outgoing,
+        learners_next: c.learners_next.clone(),
+        auto_leave: c.auto_leave,
+    }
+}
+
+/// Clears all membership sets.
+pub fn Configuration.clear(mut c: Configuration) {
+    c.voters.clear()
+    c.learners.clear()
+    c.learners_next.clear()
+    c.auto_leave = false
+}
+
+/// Returns `true` if `c` is currently in a Joint Consensus configuration.
+@inline
+pub fn Configuration.is_joint(c: Configuration) -> bool {
+    c.voters.is_joint()
+}
+
+/// Progress map mutation operation produced by `Changer`.
+@derive(Copy, std.Eq, std.Show)
+pub enum MapChangeType {
+    Add,
+    Remove,
+}
+
+/// Single peer addition or removal recorded by `Changer`.
+@derive(Copy, std.Eq, std.Show)
+pub struct MapChangeEntry {
+    pub id: u64,
+    pub change_type: MapChangeType,
+}
+
+/// Tracks replication progress, membership configuration, and election votes for all peers.
+@derive(std.Eq, std.Show)
+pub struct ProgressTracker {
+    /// Sorted by `PeerProgress.id` ascending for deterministic iteration & O(log N) lookup.
+    pub peers: Vec<PeerProgress>,
+    pub conf: Configuration,
+    /// Sorted by `VoteRecord.id` ascending.
+    pub votes: Vec<VoteRecord>,
+    pub max_inflight: u64,
+}
+
+/// Creates an empty `ProgressTracker` with `max_inflight` window size.
+pub fn ProgressTracker.new(max_inflight: u64) -> ProgressTracker {
+    ProgressTracker {
+        peers: Vec.new<PeerProgress>(),
+        conf: Configuration.empty(),
+        votes: Vec.new<VoteRecord>(),
+        max_inflight,
+    }
+}
+
+/// Resets peers, configuration, and votes to empty.
+pub fn ProgressTracker.clear(mut pt: ProgressTracker) {
+    pt.peers.clear()
+    pt.conf.clear()
+    pt.votes.clear()
+}
+
+/// Returns `true` iff this is a single-voter non-joint cluster.
+@inline
+pub fn ProgressTracker.is_singleton(pt: ProgressTracker) -> bool {
+    pt.conf.voters.is_singleton()
+}
+
+/// Binary-searches `pt.peers` for `id`, returning `Some(slot)` if found.
+pub fn ProgressTracker.index_of(pt: ProgressTracker, id: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = pt.peers.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = pt.peers[mid].id
+        if cur < id {
+            lo = mid + 1u64
+        } else if cur > id {
+            hi = mid
+        } else {
+            return Option.Some(mid)
+        }
+    }
+    Option.None
+}
+
+/// Returns `true` if `id` is tracked in `pt.peers`.
+@inline
+pub fn ProgressTracker.contains(pt: ProgressTracker, id: u64) -> bool {
+    pt.index_of(id).is_some()
+}
+
+/// Borrows the `Progress` of `id`, if present.
+pub fn ProgressTracker.get_view(pt: ProgressTracker, id: u64) -> Option<view Progress> {
+    match pt.index_of(id) {
+        .Some(idx) => Option.Some(pt.peers[idx].progress),
+        .None => Option.None,
+    }
+}
+
+/// Returns the maximal jointly-committed index across active voters (zero-alloc for `<= 16` voters).
+pub fn ProgressTracker.maximal_committed_index(pt: ProgressTracker) -> u64 {
+    pt.conf.voters.committed_index(pt.peers.view_of())
+}
+
+/// Clears all recorded votes for a fresh election round.
+@inline
+pub fn ProgressTracker.reset_votes(mut pt: ProgressTracker) {
+    pt.votes.clear()
+}
+
+/// Records a vote from `id` (`granted = true` or `false`), ignoring duplicate votes from the same peer.
+pub fn ProgressTracker.record_vote(mut pt: ProgressTracker, id: u64, granted: bool) {
+    let lo: u64 = 0u64
+    let hi: u64 = pt.votes.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = pt.votes[mid].id
+        if cur < id {
+            lo = mid + 1u64
+        } else if cur > id {
+            hi = mid
+        } else {
+            return
+        }
+    }
+    let _ok: Result<(), std.NotFound> = try pt.votes.insert(lo, VoteRecord { id, granted })
+}
+
+/// Counts `(granted, rejected, VoteResult)` over current voters.
+pub fn ProgressTracker.tally_votes(pt: ProgressTracker) -> (u64, u64, VoteResult) {
+    let granted: u64 = 0u64
+    let rejected: u64 = 0u64
+    for i in 0u64..pt.votes.len() {
+        let vr: VoteRecord = pt.votes[i]
+        if !pt.conf.voters.contains(vr.id) {
+            continue
+        }
+        if vr.granted {
+            granted += 1u64
+        } else {
+            rejected += 1u64
+        }
+    }
+    let res: VoteResult = pt.conf.voters.vote_result(pt.votes.view_of())
+    (granted, rejected, res)
+}
+
+/// Evaluates whether a quorum of voters has been active recently from the leader's perspective,
+/// resetting `recent_active` on all other peers to `false`.
+pub fn ProgressTracker.quorum_recently_active(mut pt: ProgressTracker, perspective_of: u64) -> bool {
+    let active: Vec<u64> = Vec.with_capacity<u64>(pt.peers.len())
+    for i in 0u64..pt.peers.len() {
+        let id: u64 = pt.peers[i].id
+        if id == perspective_of {
+            pt.peers[i].progress.recent_active = true
+            active.push(id)
+        } else if pt.peers[i].progress.recent_active {
+            active.push(id)
+            pt.peers[i].progress.recent_active = false
+        }
+    }
+    // `pt.peers` is sorted by `id`, so `active` is already strictly sorted!
+    pt.conf.voters.has_quorum(active.view_of())
+}
+
+/// Returns `true` iff sorted `acks` satisfies the active (possibly joint) quorum.
+@inline
+pub fn ProgressTracker.has_quorum(pt: ProgressTracker, acks: [u64]) -> bool {
+    pt.conf.voters.has_quorum(acks)
+}
+
+/// Inserts or updates a peer in sorted `pt.peers`.
+priv fn ProgressTracker.insert_peer(mut pt: ProgressTracker, id: u64, move pr: Progress) {
+    let lo: u64 = 0u64
+    let hi: u64 = pt.peers.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u64 = pt.peers[mid].id
+        if cur < id {
+            lo = mid + 1u64
+        } else if cur > id {
+            hi = mid
+        } else {
+            pt.peers[mid].progress = move pr
+            return
+        }
+    }
+    let _ok: Result<(), std.NotFound> = try pt.peers.insert(lo, PeerProgress { id, progress: move pr })
+}
+
+/// Removes a peer from sorted `pt.peers`.
+priv fn ProgressTracker.remove_peer(mut pt: ProgressTracker, id: u64) {
+    match pt.index_of(id) {
+        .Some(idx) => {
+            let _removed: Option<PeerProgress> = pt.peers.try_remove(idx)
+        }
+        .None => {}
+    }
+}
+
+/// Applies validated `conf` and incremental `changes` onto `pt`, initializing newly added peers
+/// at `next_idx` with `recent_active = true` (preventing premature CheckQuorum step-down).
+pub fn ProgressTracker.apply_conf(
+    mut pt: ProgressTracker,
+    move conf: Configuration,
+    changes: [MapChangeEntry],
+    next_idx: u64,
+) {
+    pt.conf = move conf
+    for i in 0u64..changes.len {
+        let ch: MapChangeEntry = changes[i]
+        match ch.change_type {
+            MapChangeType.Add => {
+                let pr: Progress = Progress.new(next_idx, pt.max_inflight)
+                pr.recent_active = true
+                pt.insert_peer(ch.id, move pr)
+            }
+            MapChangeType.Remove => {
+                pt.remove_peer(ch.id)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration Changer & Joint Consensus Engine (`confchange/changer.rs`, `restore.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn incr_contains(pt: ProgressTracker, changes: [MapChangeEntry], id: u64) -> bool {
+    let i: u64 = changes.len
+    while i > 0u64 {
+        i -= 1u64
+        if changes[i].id == id {
+            return changes[i].change_type == MapChangeType.Add
+        }
+    }
+    pt.contains(id)
+}
+
+priv fn check_conf_invariants(
+    pt: ProgressTracker,
+    cfg: Configuration,
+    changes: [MapChangeEntry],
+) fails { RaftError } {
+    let all_voters: Vec<u64> = cfg.voters.union_ids()
+    for i in 0u64..all_voters.len() {
+        if !incr_contains(pt, changes, all_voters[i]) {
+            fail RaftError.ConfChangeError { msg: "missing progress entry for voter" }
+        }
+    }
+    for i in 0u64..cfg.learners.len() {
+        let id: u64 = cfg.learners[i]
+        if !incr_contains(pt, changes, id) {
+            fail RaftError.ConfChangeError { msg: "missing progress entry for learner" }
+        }
+        if cfg.voters.outgoing.contains(id) {
+            fail RaftError.ConfChangeError { msg: "peer present in both learners and outgoing voters" }
+        }
+        if cfg.voters.incoming.contains(id) {
+            fail RaftError.ConfChangeError { msg: "peer present in both learners and incoming voters" }
+        }
+    }
+    for i in 0u64..cfg.learners_next.len() {
+        let id: u64 = cfg.learners_next[i]
+        if !incr_contains(pt, changes, id) {
+            fail RaftError.ConfChangeError { msg: "missing progress entry for learners_next" }
+        }
+        if !cfg.voters.outgoing.contains(id) {
+            fail RaftError.ConfChangeError { msg: "peer in learners_next is not in outgoing voters" }
+        }
+    }
+    if !cfg.is_joint() {
+        if !cfg.learners_next.is_empty() {
+            fail RaftError.ConfChangeError { msg: "learners_next must be empty when not joint" }
+        }
+        if cfg.auto_leave {
+            fail RaftError.ConfChangeError { msg: "auto_leave must be false when not joint" }
+        }
+    }
+}
+
+priv fn changer_apply_ops(
+    pt: ProgressTracker,
+    mut cfg: Configuration,
+    mut changes: Vec<MapChangeEntry>,
+    ccs: [ConfChangeSingle],
+) fails { RaftError } {
+    for i in 0u64..ccs.len {
+        let cc: ConfChangeSingle = ccs[i]
+        if cc.node_id == INVALID_ID {
+            continue
+        }
+        let id: u64 = cc.node_id
+        match cc.change_type {
+            ConfChangeType.AddNode => {
+                if !incr_contains(pt, changes.view_of(), id) {
+                    let _ins: bool = cfg.voters.incoming.insert(id)
+                    changes.push(MapChangeEntry { id, change_type: MapChangeType.Add })
+                } else {
+                    let _ins: bool = cfg.voters.incoming.insert(id)
+                    let _rm1: bool = sorted_u64_remove(mut cfg.learners, id)
+                    let _rm2: bool = sorted_u64_remove(mut cfg.learners_next, id)
+                }
+            }
+            ConfChangeType.AddLearnerNode => {
+                if !incr_contains(pt, changes.view_of(), id) {
+                    let _ins: bool = sorted_u64_insert(mut cfg.learners, id)
+                    changes.push(MapChangeEntry { id, change_type: MapChangeType.Add })
+                } else if !sorted_u64_contains(cfg.learners.view_of(), id) {
+                    let _rm0: bool = cfg.voters.incoming.remove(id)
+                    let _rm1: bool = sorted_u64_remove(mut cfg.learners, id)
+                    let _rm2: bool = sorted_u64_remove(mut cfg.learners_next, id)
+                    if cfg.voters.outgoing.contains(id) {
+                        let _ins_n: bool = sorted_u64_insert(mut cfg.learners_next, id)
+                    } else {
+                        let _ins_l: bool = sorted_u64_insert(mut cfg.learners, id)
+                    }
+                }
+            }
+            ConfChangeType.RemoveNode => {
+                if incr_contains(pt, changes.view_of(), id) {
+                    let _rm0: bool = cfg.voters.incoming.remove(id)
+                    let _rm1: bool = sorted_u64_remove(mut cfg.learners, id)
+                    let _rm2: bool = sorted_u64_remove(mut cfg.learners_next, id)
+                    if !cfg.voters.outgoing.contains(id) {
+                        changes.push(MapChangeEntry { id, change_type: MapChangeType.Remove })
+                    }
+                }
+            }
+        }
+    }
+    if cfg.voters.incoming.is_empty() {
+        fail RaftError.ConfChangeError { msg: "removed all voters" }
+    }
+}
+
+/// Validates and computes a simple (at most 1 voter delta) non-joint configuration transition.
+pub fn changer_simple(
+    pt: ProgressTracker,
+    ccs: [ConfChangeSingle],
+) -> (Configuration, Vec<MapChangeEntry>) fails { RaftError } {
+    if pt.conf.is_joint() {
+        fail RaftError.ConfChangeError { msg: "cannot apply simple conf change in joint config" }
+    }
+    let changes: Vec<MapChangeEntry> = Vec.new<MapChangeEntry>()
+    check_conf_invariants(pt, pt.conf, changes.view_of())?
+    let cfg: Configuration = pt.conf.clone()
+    changer_apply_ops(pt, mut cfg, mut changes, ccs)?
+    if sorted_u64_sym_diff_count(cfg.voters.incoming.ids_view(), pt.conf.voters.incoming.ids_view()) > 1u64 {
+        fail RaftError.ConfChangeError { msg: "more than one voter changed without entering joint config" }
+    }
+    check_conf_invariants(pt, cfg, changes.view_of())?
+    (move cfg, move changes)
+}
+
+/// Validates and computes entering a Joint Consensus configuration `C_{new,old}`.
+pub fn changer_enter_joint(
+    pt: ProgressTracker,
+    auto_leave: bool,
+    ccs: [ConfChangeSingle],
+) -> (Configuration, Vec<MapChangeEntry>) fails { RaftError } {
+    if pt.conf.is_joint() {
+        fail RaftError.ConfChangeError { msg: "config is already joint" }
+    }
+    let changes: Vec<MapChangeEntry> = Vec.new<MapChangeEntry>()
+    check_conf_invariants(pt, pt.conf, changes.view_of())?
+    let cfg: Configuration = pt.conf.clone()
+    if cfg.voters.incoming.is_empty() {
+        fail RaftError.ConfChangeError { msg: "cannot make a zero-voter config joint" }
+    }
+    let prev_in: [u64] = cfg.voters.incoming.ids_view()
+    for i in 0u64..prev_in.len {
+        let _ins: bool = cfg.voters.outgoing.insert(prev_in[i])
+    }
+    changer_apply_ops(pt, mut cfg, mut changes, ccs)?
+    cfg.auto_leave = auto_leave
+    check_conf_invariants(pt, cfg, changes.view_of())?
+    (move cfg, move changes)
+}
+
+/// Validates and computes leaving a Joint Consensus configuration (`C_{new,old} -> C_new`),
+/// promoting staged `learners_next` into `learners` and pruning removed outgoing voters.
+pub fn changer_leave_joint(pt: ProgressTracker) -> (Configuration, Vec<MapChangeEntry>) fails { RaftError } {
+    if !pt.conf.is_joint() {
+        fail RaftError.ConfChangeError { msg: "cannot leave a non-joint config" }
+    }
+    let changes: Vec<MapChangeEntry> = Vec.new<MapChangeEntry>()
+    check_conf_invariants(pt, pt.conf, changes.view_of())?
+    let cfg: Configuration = pt.conf.clone()
+    for i in 0u64..cfg.learners_next.len() {
+        let _ins: bool = sorted_u64_insert(mut cfg.learners, cfg.learners_next[i])
+    }
+    cfg.learners_next.clear()
+    let out_ids: [u64] = cfg.voters.outgoing.ids_view()
+    for i in 0u64..out_ids.len {
+        let id: u64 = out_ids[i]
+        if !cfg.voters.incoming.contains(id) && !sorted_u64_contains(cfg.learners.view_of(), id) {
+            changes.push(MapChangeEntry { id, change_type: MapChangeType.Remove })
+        }
+    }
+    cfg.voters.outgoing.clear()
+    cfg.auto_leave = false
+    check_conf_invariants(pt, cfg, changes.view_of())?
+    (move cfg, move changes)
+}
+
+/// Replays a persisted `ConfState` into an empty `ProgressTracker` (`confchange/restore.rs`).
+pub fn confchange_restore(
+    mut pt: ProgressTracker,
+    next_idx: u64,
+    cs: ConfState,
+) fails { RaftError } {
+    let outgoing: Vec<ConfChangeSingle> = Vec.with_capacity<ConfChangeSingle>(cs.voters_outgoing.len())
+    let incoming: Vec<ConfChangeSingle> = Vec.new<ConfChangeSingle>()
+    for i in 0u64..cs.voters_outgoing.len() {
+        let id: u64 = cs.voters_outgoing[i]
+        outgoing.push(ConfChangeSingle.new(ConfChangeType.AddNode, id))
+        incoming.push(ConfChangeSingle.new(ConfChangeType.RemoveNode, id))
+    }
+    for i in 0u64..cs.voters.len() {
+        incoming.push(ConfChangeSingle.new(ConfChangeType.AddNode, cs.voters[i]))
+    }
+    for i in 0u64..cs.learners.len() {
+        incoming.push(ConfChangeSingle.new(ConfChangeType.AddLearnerNode, cs.learners[i]))
+    }
+    for i in 0u64..cs.learners_next.len() {
+        incoming.push(ConfChangeSingle.new(ConfChangeType.AddLearnerNode, cs.learners_next[i]))
+    }
+    if outgoing.is_empty() {
+        for i in 0u64..incoming.len() {
+            let one: [ConfChangeSingle; 1] = [incoming[i]]
+            let res: (Configuration, Vec<MapChangeEntry>) = changer_simple(pt, one)?
+            pt.apply_conf(move res.0, res.1.view_of(), next_idx)
+        }
+    } else {
+        for i in 0u64..outgoing.len() {
+            let one: [ConfChangeSingle; 1] = [outgoing[i]]
+            let res: (Configuration, Vec<MapChangeEntry>) = changer_simple(pt, one)?
+            pt.apply_conf(move res.0, res.1.view_of(), next_idx)
+        }
+        let res: (Configuration, Vec<MapChangeEntry>) = changer_enter_joint(pt, cs.auto_leave, incoming.view_of())?
+        pt.apply_conf(move res.0, res.1.view_of(), next_idx)
+    }
+}

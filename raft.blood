@@ -1,0 +1,1534 @@
+/// Core Raft consensus state machine (`tikv/raft-rs` `src/raft.rs` design).
+///
+/// 100% Sans-I/O and 100% deterministic: logical ticks only, deterministic SplitMix64 PRNG
+/// (`std.rand.seeded(cfg.rng_seed)`), zero OS clocks/RNG, zero `unsafe`, `caps: []`.
+namespace raft
+
+/// Core Raft consensus state machine parameterized over any durable `Storage` backend `S`.
+pub struct Raft<S> {
+    /// Local peer identity (non-zero).
+    pub id: u64,
+    /// Current Raft term.
+    pub term: u64,
+    /// Candidate voted for in `term` (`INVALID_ID` if none).
+    pub vote: u64,
+    /// Completed linearizable read states queued for the next `Ready`.
+    pub read_states: Vec<ReadState>,
+    /// Persistent + unstable Raft log.
+    pub raft_log: RaftLog<S>,
+    /// Maximum in-flight `Append` RPCs per peer.
+    pub max_inflight: u64,
+    /// Maximum approximate entry bytes per `Append` RPC.
+    pub max_msg_size: u64,
+    /// Progress tracker, membership configuration, and election votes.
+    pub prs: ProgressTracker,
+    /// Current consensus role (`Follower`, `PreCandidate`, `Candidate`, `Leader`).
+    pub state: StateRole,
+    /// `true` iff this peer is a voter in the active configuration and eligible for election.
+    pub promotable: bool,
+    /// Outbound protocol messages buffered for the next `Ready`.
+    pub msgs: Vec<Message>,
+    /// Current known leader ID (`INVALID_ID` if unknown).
+    pub leader_id: u64,
+    /// Target peer ID while leadership transfer is in progress.
+    pub lead_transferee: Option<u64>,
+    /// Conservative upper bound on the index of any pending unapplied configuration change.
+    pub pending_conf_index: u64,
+    /// Index of a snapshot explicitly requested by this follower (`INVALID_INDEX` if none).
+    pub pending_request_snapshot: u64,
+    /// Linearizable `ReadIndex` quorum tracker.
+    pub read_only: ReadOnly,
+    /// Bounded queue of remote `ReadIndex` requests postponed until leader commits in `term`.
+    pub pending_read_index_messages: PendingReadIndexMessages,
+    /// Logical ticks elapsed since last election reset / leader contact.
+    pub election_elapsed: u64,
+    /// Logical ticks elapsed since last leader heartbeat broadcast.
+    pub heartbeat_elapsed: u64,
+    /// Leader steps down if quorum is not active during an election timeout.
+    pub check_quorum: bool,
+    /// Enables two-phase Pre-Vote election protocol (Raft thesis §9.6).
+    pub pre_vote: bool,
+    /// Skips empty commit-notification `Append` broadcasts when `true`.
+    pub skip_bcast_commit: bool,
+    /// Batches contiguous `Append` messages queued to the same peer when `true`.
+    pub batch_append: bool,
+    /// Drops follower proposals instead of forwarding to the leader when `true`.
+    pub disable_proposal_forwarding: bool,
+    /// Heartbeat interval in ticks.
+    pub heartbeat_timeout: u64,
+    /// Base election timeout in ticks.
+    pub election_timeout: u64,
+    /// Current randomized election timeout in `[min_election_timeout, max_election_timeout)`.
+    pub randomized_election_timeout: u64,
+    /// Minimum randomized election timeout in ticks.
+    pub min_election_timeout: u64,
+    /// Exclusive upper bound for randomized election timeout in ticks.
+    pub max_election_timeout: u64,
+    /// Election priority hint for equally up-to-date candidates.
+    pub priority: i64,
+    /// Maximum uncommitted payload bytes allowed on the leader (`NO_LIMIT` = unlimited).
+    pub max_uncommitted_size: u64,
+    /// Current uncommitted payload bytes tracked by the leader.
+    pub uncommitted_size: u64,
+    /// Log tail index when this node became leader (guards `reduce_uncommitted_size`).
+    pub last_log_tail_index: u64,
+    /// Maximum approximate committed entry bytes returned per `Ready`.
+    pub max_committed_size_per_ready: u64,
+    /// Deterministic per-node PRNG stream for election timeout jitter.
+    priv rng: std.rand.Rng,
+}
+
+/// Constructs and initializes a `Raft<S>` state machine from `cfg` and durable `store`.
+pub fn Raft.new<S: Storage>(cfg: Config, move store: S) -> Raft<S> fails { RaftError } {
+    cfg.validate()?
+    let rs: RaftState = Storage.initial_state(store)?
+    let log: RaftLog<S> = RaftLog.new(move store, cfg.max_apply_unpersisted_log_limit)?
+    let min_to: u64 = cfg.effective_min_election_tick()
+    let max_to: u64 = cfg.effective_max_election_tick()
+    let r: Raft<S> = Raft<S> {
+        id: cfg.id,
+        term: 0u64,
+        vote: INVALID_ID,
+        read_states: Vec.new<ReadState>(),
+        raft_log: move log,
+        max_inflight: cfg.max_inflight_msgs,
+        max_msg_size: cfg.max_size_per_msg,
+        prs: ProgressTracker.new(cfg.max_inflight_msgs),
+        state: StateRole.Follower,
+        promotable: false,
+        msgs: Vec.new<Message>(),
+        leader_id: INVALID_ID,
+        lead_transferee: Option.None,
+        pending_conf_index: 0u64,
+        pending_request_snapshot: INVALID_INDEX,
+        read_only: ReadOnly.new(cfg.read_only_option),
+        pending_read_index_messages: PendingReadIndexMessages.new(cfg.max_pending_read_index_size),
+        election_elapsed: 0u64,
+        heartbeat_elapsed: 0u64,
+        check_quorum: cfg.check_quorum,
+        pre_vote: cfg.pre_vote,
+        skip_bcast_commit: cfg.skip_bcast_commit,
+        batch_append: cfg.batch_append,
+        disable_proposal_forwarding: cfg.disable_proposal_forwarding,
+        heartbeat_timeout: cfg.heartbeat_tick,
+        election_timeout: cfg.election_tick,
+        randomized_election_timeout: min_to,
+        min_election_timeout: min_to,
+        max_election_timeout: max_to,
+        priority: cfg.priority,
+        max_uncommitted_size: cfg.max_uncommitted_size,
+        uncommitted_size: 0u64,
+        last_log_tail_index: 0u64,
+        max_committed_size_per_ready: cfg.max_committed_size_per_ready,
+        rng: std.rand.seeded(cfg.rng_seed),
+    }
+
+    if !rs.conf_state.is_empty() {
+        confchange_restore(mut r.prs, r.raft_log.last_index(), rs.conf_state)?
+        let new_cs: ConfState = r.post_conf_change()
+        if !conf_state_eq(new_cs, rs.conf_state) {
+            fail RaftError.InvalidState { msg: "restored ConfState mismatch during Raft.new" }
+        }
+    }
+    if !rs.hard_state.is_empty() {
+        r.load_state(rs.hard_state)?
+    }
+    if cfg.applied > 0u64 {
+        r.commit_apply_internal(cfg.applied, true)
+    }
+    let init_term: u64 = r.term
+    r.become_follower(init_term, INVALID_ID)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// State Accessors & Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the current volatile `SoftState`.
+@inline
+pub fn Raft.soft_state<S: Storage>(r: Raft<S>) -> SoftState {
+    SoftState {
+        leader_id: r.leader_id,
+        raft_state: r.state,
+    }
+}
+
+/// Returns the current durable `HardState`.
+@inline
+pub fn Raft.hard_state<S: Storage>(r: Raft<S>) -> HardState {
+    HardState {
+        term: r.term,
+        vote: r.vote,
+        commit: r.raft_log.committed,
+    }
+}
+
+/// Returns `true` if the node is a leader with `check_quorum` enabled.
+@inline
+pub fn Raft.in_lease<S: Storage>(r: Raft<S>) -> bool {
+    r.state == StateRole.Leader && r.check_quorum
+}
+
+/// Returns `true` if the leader has committed an entry created in its current term.
+@inline
+pub fn Raft.commit_to_current_term<S: Storage>(r: Raft<S>) -> bool {
+    r.raft_log.match_term(r.raft_log.committed, r.term)
+}
+
+/// Returns `true` if the node has applied an entry created in its current term.
+@inline
+pub fn Raft.apply_to_current_term<S: Storage>(r: Raft<S>) -> bool {
+    r.raft_log.match_term(r.raft_log.applied, r.term)
+}
+
+/// Returns `true` if there may be an unapplied configuration change in the log.
+@inline
+pub fn Raft.has_pending_conf<S: Storage>(r: Raft<S>) -> bool {
+    r.pending_conf_index > r.raft_log.applied
+}
+
+/// Returns `true` if advancing `committed` should broadcast an empty `Append` immediately.
+@inline
+pub fn Raft.should_bcast_commit<S: Storage>(r: Raft<S>) -> bool {
+    !r.skip_bcast_commit || r.has_pending_conf()
+}
+
+/// Returns `true` if `election_elapsed >= randomized_election_timeout`.
+@inline
+pub fn Raft.pass_election_timeout<S: Storage>(r: Raft<S>) -> bool {
+    r.election_elapsed >= r.randomized_election_timeout
+}
+
+/// Regenerates `randomized_election_timeout` in `[min_election_timeout, max_election_timeout)`
+/// using the node's deterministic SplitMix64 PRNG.
+pub fn Raft.reset_randomized_election_timeout<S: Storage>(mut r: Raft<S>) {
+    let span: u64 = r.max_election_timeout - r.min_election_timeout
+    let jitter: u64 = if span > 0u64 { r.rng.below(span) } else { 0u64 }
+    r.randomized_election_timeout = r.min_election_timeout + jitter
+}
+
+/// Overrides the randomized election timeout explicitly (useful for deterministic unit tests).
+pub fn Raft.set_randomized_election_timeout<S: Storage>(mut r: Raft<S>, t: u64) {
+    r.randomized_election_timeout = t
+}
+
+/// Returns the total count of pending read-index requests (active + postponed).
+@inline
+pub fn Raft.pending_read_count<S: Storage>(r: Raft<S>) -> u64 {
+    r.read_only.pending_read_count() + r.pending_read_index_messages.len()
+}
+
+/// Returns the number of ready read states buffered for the next `Ready`.
+@inline
+pub fn Raft.ready_read_count<S: Storage>(r: Raft<S>) -> u64 {
+    r.read_states.len()
+}
+
+/// Loads persisted `HardState` into the node on startup.
+pub fn Raft.load_state<S: Storage>(mut r: Raft<S>, hs: HardState) fails { RaftError } {
+    if hs.commit < r.raft_log.committed || hs.commit > r.raft_log.last_index() {
+        fail RaftError.InvalidState { msg: "HardState.commit is out of log bounds" }
+    }
+    r.raft_log.committed = hs.commit
+    r.term = hs.term
+    r.vote = hs.vote
+}
+
+/// Aborts any in-progress leadership transfer.
+@inline
+pub fn Raft.abort_leader_transfer<S: Storage>(mut r: Raft<S>) {
+    r.lead_transferee = Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Uncommitted Size Accounting
+// ---------------------------------------------------------------------------
+
+priv fn Raft.maybe_increase_uncommitted_size<S: Storage>(mut r: Raft<S>, ents: [Entry]) -> bool {
+    if r.max_uncommitted_size == NO_LIMIT {
+        return true
+    }
+    let sz: u64 = 0u64
+    for i in 0u64..ents.len {
+        sz = sz.saturating_add(ents[i].data.len())
+    }
+    if sz == 0u64 || r.uncommitted_size == 0u64 || r.uncommitted_size.saturating_add(sz) <= r.max_uncommitted_size {
+        r.uncommitted_size = r.uncommitted_size.saturating_add(sz)
+        true
+    } else {
+        false
+    }
+}
+
+/// Subtracts newly committed entries' payload bytes from `uncommitted_size`.
+pub fn Raft.reduce_uncommitted_size<S: Storage>(mut r: Raft<S>, ents: [Entry]) {
+    if r.state != StateRole.Leader || r.max_uncommitted_size == NO_LIMIT || ents.len == 0u64 {
+        return
+    }
+    let sz: u64 = 0u64
+    for i in 0u64..ents.len {
+        if ents[i].index > r.last_log_tail_index {
+            sz = sz.saturating_add(ents[i].data.len())
+        }
+    }
+    if sz > r.uncommitted_size {
+        r.uncommitted_size = 0u64
+    } else {
+        r.uncommitted_size -= sz
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Message Construction & Replication
+// ---------------------------------------------------------------------------
+
+priv fn Raft.send<S: Storage>(mut r: Raft<S>, move m: Message) {
+    if m.from == INVALID_ID {
+        m.from = r.id
+    }
+    let is_vote: bool = match m.msg_type {
+        MessageType.RequestVote
+        | MessageType.RequestPreVote
+        | MessageType.RequestVoteResponse
+        | MessageType.RequestPreVoteResponse => true,
+        _ => false,
+    }
+    if !is_vote {
+        if m.msg_type != MessageType.Propose && m.msg_type != MessageType.ReadIndex {
+            m.term = r.term
+        }
+    }
+    if m.msg_type == MessageType.RequestVote || m.msg_type == MessageType.RequestPreVote {
+        m.priority = r.priority
+    }
+    r.msgs.push(move m)
+}
+
+priv fn Raft.prepare_send_snapshot_at<S: Storage>(mut r: Raft<S>, idx: u64, mut m: Message) -> bool {
+    let to: u64 = r.prs.peers[idx].id
+    if !r.prs.peers[idx].progress.recent_active {
+        return false
+    }
+    let req_snap: u64 = r.prs.peers[idx].progress.pending_request_snapshot
+    let snap_res: Result<Snapshot, RaftError> = try r.raft_log.snapshot(req_snap, to)
+    match snap_res {
+        .Ok(snap) => {
+            if snap.is_empty() {
+                return false
+            }
+            let sindex: u64 = snap.metadata.index
+            m.msg_type = MessageType.Snapshot
+            m.snapshot = move snap
+            r.prs.peers[idx].progress.become_snapshot(sindex)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn Raft.try_batching_at<S: Storage>(mut r: Raft<S>, idx: u64, to: u64, mut ents: Vec<Entry>) -> bool {
+    let n_msgs: u64 = r.msgs.len()
+    for i in 0u64..n_msgs {
+        if r.msgs[i].msg_type == MessageType.Append && r.msgs[i].to == to {
+            if !ents.is_empty() {
+                if !is_continuous_ents(r.msgs[i], ents.view_of()) {
+                    return false
+                }
+                let taken: Vec<Entry> = std.mem.take(mut ents)
+                for e in move taken {
+                    r.msgs[i].entries.push(move e)
+                }
+                let last_idx: u64 = r.msgs[i].entries[r.msgs[i].entries.len() - 1u64].index
+                r.prs.peers[idx].progress.update_state(last_idx)
+            }
+            r.msgs[i].commit = r.raft_log.committed
+            return true
+        }
+    }
+    false
+}
+
+priv fn Raft.maybe_send_append_at<S: Storage>(mut r: Raft<S>, idx: u64, allow_empty: bool) -> bool {
+    if r.prs.peers[idx].progress.is_paused() {
+        return false
+    }
+    let to: u64 = r.prs.peers[idx].id
+    let m: Message = Message.to_peer(to, MessageType.Append)
+    if r.prs.peers[idx].progress.pending_request_snapshot != INVALID_INDEX {
+        if !r.prepare_send_snapshot_at(idx, mut m) {
+            return false
+        }
+        r.send(move m)
+        return true
+    }
+    let next_idx: u64 = r.prs.peers[idx].progress.next_idx
+    let prev_idx: u64 = if next_idx > 0u64 { next_idx - 1u64 } else { 0u64 }
+    let prev_term: u64 = try {
+        r.raft_log.term(prev_idx)?
+    } catch {
+        RaftError.Store { .. } | RaftError.InvalidState { .. } => {
+            if !r.prepare_send_snapshot_at(idx, mut m) {
+                return false
+            }
+            r.send(move m)
+            return true
+        }
+        RaftError.StepLocalMsg
+        | RaftError.StepPeerNotFound
+        | RaftError.ProposalDropped
+        | RaftError.ConfigInvalid { .. }
+        | RaftError.Codec { .. }
+        | RaftError.ConfChangeError { .. }
+        | RaftError.RequestSnapshotDropped => return false,
+    }
+    let ents: Vec<Entry> = try {
+        r.raft_log.entries(next_idx, r.max_msg_size)?
+    } catch {
+        RaftError.Store { err: StorageError.LogTemporarilyUnavailable } => return false,
+        RaftError.Store { .. } | RaftError.InvalidState { .. } => {
+            if !r.prepare_send_snapshot_at(idx, mut m) {
+                return false
+            }
+            r.send(move m)
+            return true
+        }
+        RaftError.StepLocalMsg
+        | RaftError.StepPeerNotFound
+        | RaftError.ProposalDropped
+        | RaftError.ConfigInvalid { .. }
+        | RaftError.Codec { .. }
+        | RaftError.ConfChangeError { .. }
+        | RaftError.RequestSnapshotDropped => return false,
+    }
+    if !allow_empty && ents.is_empty() {
+        return false
+    }
+    if r.batch_append && r.try_batching_at(idx, to, mut ents) {
+        return true
+    }
+    m.index = prev_idx
+    m.log_term = prev_term
+    m.commit = r.raft_log.committed
+    let has_ents: bool = !ents.is_empty()
+    let last_ent_idx: u64 = if has_ents { ents[ents.len() - 1u64].index } else { 0u64 }
+    m.entries = move ents
+    if has_ents {
+        r.prs.peers[idx].progress.update_state(last_ent_idx)
+    }
+    r.send(move m)
+    true
+}
+
+/// Sends an `Append` (or `Snapshot`) RPC to peer `to`.
+pub fn Raft.send_append<S: Storage>(mut r: Raft<S>, to: u64) {
+    match r.prs.index_of(to) {
+        .Some(idx) => {
+            let _sent: bool = r.maybe_send_append_at(idx, true)
+        }
+        .None => {}
+    }
+}
+
+/// Sends as many pipelined `Append` RPCs to `to` as `Inflights` allows (without empty messages).
+pub fn Raft.send_append_aggressively<S: Storage>(mut r: Raft<S>, to: u64) {
+    match r.prs.index_of(to) {
+        .Some(idx) => {
+            while r.maybe_send_append_at(idx, false) {}
+        }
+        .None => {}
+    }
+}
+
+/// Broadcasts `Append` RPCs to every peer other than `self`.
+pub fn Raft.bcast_append<S: Storage>(mut r: Raft<S>) {
+    let n: u64 = r.prs.peers.len()
+    for i in 0u64..n {
+        if r.prs.peers[i].id != r.id {
+            let _sent: bool = r.maybe_send_append_at(i, true)
+        }
+    }
+}
+
+priv fn Raft.send_heartbeat_at<S: Storage>(mut r: Raft<S>, idx: u64, ctx: Option<Vec<u8>>) {
+    let to: u64 = r.prs.peers[idx].id
+    let matched: u64 = r.prs.peers[idx].progress.matched
+    let commit: u64 = if matched < r.raft_log.committed { matched } else { r.raft_log.committed }
+    let m: Message = Message.to_peer(to, MessageType.Heartbeat)
+    m.commit = commit
+    match ctx {
+        .Some(c) => m.context = c.clone(),
+        .None => {}
+    }
+    r.send(move m)
+}
+
+/// Broadcasts heartbeats carrying `ctx` to every peer other than `self`.
+pub fn Raft.bcast_heartbeat_with_ctx<S: Storage>(mut r: Raft<S>, ctx: Option<Vec<u8>>) {
+    let n: u64 = r.prs.peers.len()
+    for i in 0u64..n {
+        if r.prs.peers[i].id != r.id {
+            r.send_heartbeat_at(i, ctx)
+        }
+    }
+}
+
+/// Broadcasts heartbeats to all peers, attaching the latest confirmable `ReadIndex` context if any.
+pub fn Raft.bcast_heartbeat<S: Storage>(mut r: Raft<S>) {
+    let ctx: Option<Vec<u8>> = r.read_only.last_confirmable_request_ctx()
+    r.bcast_heartbeat_with_ctx(ctx)
+}
+
+/// Sends a heartbeat broadcast immediately if this node is the leader.
+pub fn Raft.ping<S: Storage>(mut r: Raft<S>) {
+    if r.state == StateRole.Leader {
+        r.bcast_heartbeat()
+    }
+}
+
+/// Sends `MsgTimeoutNow` to `to` to finalize leadership transfer.
+pub fn Raft.send_timeout_now<S: Storage>(mut r: Raft<S>, to: u64) {
+    let m: Message = Message.to_peer(to, MessageType.TimeoutNow)
+    r.send(move m)
+}
+
+// ---------------------------------------------------------------------------
+// Committing, Persisting, and Applying
+// ---------------------------------------------------------------------------
+
+/// Attempts to advance `committed` based on active voters' `matched` indices.
+/// Returns `true` if `committed` increased.
+pub fn Raft.maybe_commit<S: Storage>(mut r: Raft<S>) -> bool {
+    let mci: u64 = r.prs.maximal_committed_index()
+    if r.raft_log.maybe_commit(mci, r.term) {
+        let committed: u64 = r.raft_log.committed
+        match r.prs.index_of(r.id) {
+            .Some(idx) => r.prs.peers[idx].progress.update_committed(committed),
+            .None => {}
+        }
+        r.release_pending_read_index_messages()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Raft.release_pending_read_index_messages<S: Storage>(mut r: Raft<S>) {
+    if r.pending_read_index_messages.is_empty() {
+        return
+    }
+    if r.state != StateRole.Leader || !r.commit_to_current_term() {
+        return
+    }
+    let msgs: Vec<Message> = r.pending_read_index_messages.take()
+    if r.prs.is_singleton() || r.read_only.option != ReadOnlyOption.Safe {
+        for m in move msgs {
+            r.handle_read_index(move m)
+        }
+        return
+    }
+    let committed: u64 = r.raft_log.committed
+    let self_id: u64 = r.id
+    for m in move msgs {
+        r.read_only.add_request(committed, move m, self_id)
+    }
+    let ctx: Option<Vec<u8>> = r.read_only.last_confirmable_request_ctx()
+    if ctx.is_some() {
+        r.bcast_heartbeat_with_ctx(ctx)
+    }
+}
+
+priv fn Raft.handle_ready_read_index<S: Storage>(mut r: Raft<S>, move req: Message, index: u64) -> Option<Message> {
+    if req.from == INVALID_ID || req.from == r.id {
+        let ctx: Vec<u8> = if !req.entries.is_empty() {
+            req.entries[0u64].data.clone()
+        } else {
+            Vec.new<u8>()
+        }
+        r.read_states.push(ReadState { index, request_ctx: move ctx })
+        return Option.None
+    }
+    let resp: Message = Message.to_peer(req.from, MessageType.ReadIndexResp)
+    resp.index = index
+    resp.entries = move req.entries
+    Option.Some(move resp)
+}
+
+priv fn Raft.handle_read_index<S: Storage>(mut r: Raft<S>, move m: Message) {
+    if r.prs.is_singleton() {
+        let read_index: u64 = r.raft_log.committed
+        match r.handle_ready_read_index(move m, read_index) {
+            .Some(resp) => r.send(move resp),
+            .None => {}
+        }
+        return
+    }
+    match r.read_only.option {
+        ReadOnlyOption.Safe => {
+            if m.entries.is_empty() {
+                return
+            }
+            let ctx: Vec<u8> = m.entries[0u64].data.clone()
+            let committed: u64 = r.raft_log.committed
+            let self_id: u64 = r.id
+            r.read_only.add_request(committed, move m, self_id)
+            r.bcast_heartbeat_with_ctx(Option.Some(move ctx))
+        }
+        ReadOnlyOption.LeaseBased => {
+            let read_index: u64 = r.raft_log.committed
+            match r.handle_ready_read_index(move m, read_index) {
+                .Some(resp) => r.send(move resp),
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Appends entries to the leader's log, stamping `term` and sequential `index`.
+/// Returns `false` if rejected by `max_uncommitted_size`.
+pub fn Raft.append_entry<S: Storage>(mut r: Raft<S>, mut es: Vec<Entry>) -> bool {
+    if !r.maybe_increase_uncommitted_size(es.view_of()) {
+        return false
+    }
+    let li: u64 = r.raft_log.last_index()
+    for i in 0u64..es.len() {
+        es[i].term = r.term
+        es[i].index = li + 1u64 + i
+    }
+    let _last: u64 = r.raft_log.append(es.view_of())
+    true
+}
+
+/// Notifies Raft that unstable entries up to `(index, term)` have been persisted in `Storage`.
+pub fn Raft.on_persist_entries<S: Storage>(mut r: Raft<S>, index: u64, term: u64) {
+    let updated: bool = r.raft_log.maybe_persist(index, term)
+    if updated && r.state == StateRole.Leader {
+        match r.prs.index_of(r.id) {
+            .Some(idx) => {
+                if r.prs.peers[idx].progress.maybe_update(index) && r.maybe_commit() && r.should_bcast_commit() {
+                    r.bcast_append()
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Notifies Raft that an installed snapshot up to `index` has been persisted in `Storage`.
+pub fn Raft.on_persist_snap<S: Storage>(mut r: Raft<S>, index: u64) {
+    let _ok: bool = r.raft_log.maybe_persist_snap(index)
+}
+
+/// Advances `applied` to `applied` and triggers automatic leave-joint transition if pending.
+pub fn Raft.commit_apply<S: Storage>(mut r: Raft<S>, applied: u64) {
+    r.commit_apply_internal(applied, false)
+}
+
+priv fn Raft.commit_apply_internal<S: Storage>(mut r: Raft<S>, applied: u64, skip_check: bool) {
+    let old_applied: u64 = r.raft_log.applied
+    if !skip_check {
+        r.raft_log.applied_to(applied)
+    } else if applied > 0u64 {
+        r.raft_log.applied_to_unchecked(applied)
+    }
+    if r.prs.conf.auto_leave
+        && old_applied <= r.pending_conf_index
+        && applied >= r.pending_conf_index
+        && r.state == StateRole.Leader
+    {
+        let e: Entry = Entry.new()
+        e.entry_type = EntryType.ConfChangeV2
+        let es: Vec<Entry> = Vec.with_capacity<Entry>(1u64)
+        es.push(move e)
+        let _ok: bool = r.append_entry(mut es)
+        r.pending_conf_index = r.raft_log.last_index()
+        r.bcast_append()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State Transitions & Ticks
+// ---------------------------------------------------------------------------
+
+/// Resets per-term volatile state and peer progresses.
+pub fn Raft.reset<S: Storage>(mut r: Raft<S>, term: u64) {
+    if r.term != term {
+        r.term = term
+        r.vote = INVALID_ID
+    }
+    r.leader_id = INVALID_ID
+    r.reset_randomized_election_timeout()
+    r.election_elapsed = 0u64
+    r.heartbeat_elapsed = 0u64
+    r.abort_leader_transfer()
+    r.prs.reset_votes()
+    r.pending_conf_index = 0u64
+    r.read_only = ReadOnly.new(r.read_only.option)
+    r.pending_read_index_messages.clear()
+    r.pending_request_snapshot = INVALID_INDEX
+
+    let last_index: u64 = r.raft_log.last_index()
+    let committed: u64 = r.raft_log.committed
+    let persisted: u64 = r.raft_log.persisted
+    let self_id: u64 = r.id
+    for i in 0u64..r.prs.peers.len() {
+        r.prs.peers[i].progress.reset(last_index + 1u64)
+        if r.prs.peers[i].id == self_id {
+            r.prs.peers[i].progress.matched = persisted
+            r.prs.peers[i].progress.committed_index = committed
+        }
+    }
+}
+
+/// Transitions this node into `Follower` for `(term, leader_id)`.
+pub fn Raft.become_follower<S: Storage>(mut r: Raft<S>, term: u64, leader_id: u64) {
+    let pending_req_snap: u64 = r.pending_request_snapshot
+    r.reset(term)
+    r.leader_id = leader_id
+    r.state = StateRole.Follower
+    r.pending_request_snapshot = pending_req_snap
+    r.raft_log.max_apply_unpersisted_log_limit = 0u64
+}
+
+/// Transitions this node into `PreCandidate` without incrementing `term` or modifying `vote`.
+pub fn Raft.become_pre_candidate<S: Storage>(mut r: Raft<S>) {
+    r.state = StateRole.PreCandidate
+    r.prs.reset_votes()
+    r.leader_id = INVALID_ID
+}
+
+/// Transitions this node into `Candidate` for `term + 1`, voting for itself.
+pub fn Raft.become_candidate<S: Storage>(mut r: Raft<S>) {
+    let next_term: u64 = r.term + 1u64
+    r.reset(next_term)
+    r.vote = r.id
+    r.state = StateRole.Candidate
+}
+
+/// Transitions this node into `Leader` for `term` and appends the leader's initial no-op entry.
+pub fn Raft.become_leader<S: Storage>(mut r: Raft<S>) {
+    let t: u64 = r.term
+    r.reset(t)
+    r.leader_id = r.id
+    r.state = StateRole.Leader
+    let last_index: u64 = r.raft_log.last_index()
+    r.uncommitted_size = 0u64
+    r.last_log_tail_index = last_index
+    match r.prs.index_of(r.id) {
+        .Some(idx) => r.prs.peers[idx].progress.become_replicate(),
+        .None => {}
+    }
+    r.pending_conf_index = last_index
+    let es: Vec<Entry> = Vec.with_capacity<Entry>(1u64)
+    es.push(Entry.new())
+    let _ok: bool = r.append_entry(mut es)
+}
+
+/// Advances the logical clock by 1 tick. Returns `true` if readiness work was likely produced.
+pub fn Raft.tick<S: Storage>(mut r: Raft<S>) -> bool {
+    match r.state {
+        StateRole.Follower | StateRole.PreCandidate | StateRole.Candidate => r.tick_election(),
+        StateRole.Leader => r.tick_heartbeat(),
+    }
+}
+
+/// Advances election timer for followers and candidates.
+pub fn Raft.tick_election<S: Storage>(mut r: Raft<S>) -> bool {
+    r.election_elapsed += 1u64
+    if !r.pass_election_timeout() || !r.promotable {
+        return false
+    }
+    r.election_elapsed = 0u64
+    let m: Message = Message.new(MessageType.Hup)
+    m.from = r.id
+    let _res: Result<(), RaftError> = try r.step(move m)
+    true
+}
+
+priv fn Raft.tick_heartbeat<S: Storage>(mut r: Raft<S>) -> bool {
+    r.heartbeat_elapsed += 1u64
+    r.election_elapsed += 1u64
+    let has_ready: bool = false
+    if r.election_elapsed >= r.election_timeout {
+        r.election_elapsed = 0u64
+        if r.check_quorum {
+            let m: Message = Message.new(MessageType.CheckQuorum)
+            m.from = r.id
+            has_ready = true
+            let _res: Result<(), RaftError> = try r.step(move m)
+        }
+        if r.state == StateRole.Leader && r.lead_transferee.is_some() {
+            r.abort_leader_transfer()
+        }
+    }
+    if r.state != StateRole.Leader {
+        return has_ready
+    }
+    if r.heartbeat_elapsed >= r.heartbeat_timeout {
+        r.heartbeat_elapsed = 0u64
+        has_ready = true
+        let m: Message = Message.new(MessageType.Beat)
+        m.from = r.id
+        let _res: Result<(), RaftError> = try r.step(move m)
+    }
+    has_ready
+}
+
+// ---------------------------------------------------------------------------
+// Elections, Pre-Vote, and Voting
+// ---------------------------------------------------------------------------
+
+priv fn Raft.poll<S: Storage>(mut r: Raft<S>, from: u64, granted: bool) -> VoteResult {
+    r.prs.record_vote(from, granted)
+    let tally: (u64, u64, VoteResult) = r.prs.tally_votes()
+    let res: VoteResult = tally.2
+    match res {
+        VoteResult.Won => {
+            if r.state == StateRole.PreCandidate {
+                r.campaign(CampaignType.Election)
+            } else {
+                r.become_leader()
+                r.bcast_append()
+            }
+        }
+        VoteResult.Lost => {
+            let t: u64 = r.term
+            r.become_follower(t, INVALID_ID)
+        }
+        VoteResult.Pending => {}
+    }
+    res
+}
+
+/// Initiates an election or pre-election campaign.
+pub fn Raft.campaign<S: Storage>(mut r: Raft<S>, kind: CampaignType) {
+    let vote_msg: MessageType = match kind {
+        CampaignType.PreElection => {
+            r.become_pre_candidate()
+            MessageType.RequestPreVote
+        }
+        CampaignType.Election | CampaignType.Transfer => {
+            r.become_candidate()
+            MessageType.RequestVote
+        }
+    }
+    let term: u64 = match kind {
+        CampaignType.PreElection => r.term + 1u64,
+        CampaignType.Election | CampaignType.Transfer => r.term,
+    }
+    if r.poll(r.id, true) == VoteResult.Won {
+        return
+    }
+    let cinfo: (u64, u64) = r.raft_log.commit_info()
+    let voters: Vec<u64> = r.prs.conf.voters.union_ids()
+    let last_idx: u64 = r.raft_log.last_index()
+    let last_term: u64 = r.raft_log.last_term()
+    for i in 0u64..voters.len() {
+        let peer_id: u64 = voters[i]
+        if peer_id == r.id {
+            continue
+        }
+        let m: Message = Message.to_peer(peer_id, vote_msg)
+        m.term = term
+        m.index = last_idx
+        m.log_term = last_term
+        m.commit = cinfo.0
+        m.commit_term = cinfo.1
+        if kind == CampaignType.Transfer {
+            m.context = campaign_transfer_context()
+        }
+        r.send(move m)
+    }
+}
+
+priv fn Raft.has_unapplied_conf_changes<S: Storage>(r: Raft<S>, lo: u64, hi: u64) -> bool {
+    if r.raft_log.applied >= r.raft_log.committed || lo >= hi {
+        return false
+    }
+    let cur: u64 = lo
+    while cur < hi {
+        let ents_res: Result<Vec<Entry>, RaftError> = try r.raft_log.slice(cur, hi, r.max_committed_size_per_ready)
+        match ents_res {
+            .Ok(ents) => {
+                if ents.is_empty() {
+                    return false
+                }
+                for i in 0u64..ents.len() {
+                    let et: EntryType = ents[i].entry_type
+                    if et == EntryType.ConfChange || et == EntryType.ConfChangeV2 {
+                        return true
+                    }
+                }
+                cur += ents.len()
+            }
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn Raft.hup<S: Storage>(mut r: Raft<S>, transfer_leader: bool) {
+    if r.state == StateRole.Leader {
+        return
+    }
+    let lo: u64 = match r.raft_log.unstable.maybe_first_index() {
+        .Some(idx) => idx,
+        .None => r.raft_log.applied + 1u64,
+    }
+    let hi: u64 = r.raft_log.committed + 1u64
+    if r.has_unapplied_conf_changes(lo, hi) {
+        return
+    }
+    if transfer_leader {
+        r.campaign(CampaignType.Transfer)
+    } else if r.pre_vote {
+        r.campaign(CampaignType.PreElection)
+    } else {
+        r.campaign(CampaignType.Election)
+    }
+}
+
+priv fn Raft.maybe_commit_by_vote<S: Storage>(mut r: Raft<S>, m: Message) {
+    if m.commit == 0u64 || m.commit_term == 0u64 {
+        return
+    }
+    let last_commit: u64 = r.raft_log.committed
+    if m.commit <= last_commit || r.state == StateRole.Leader {
+        return
+    }
+    if !r.raft_log.maybe_commit(m.commit, m.commit_term) {
+        return
+    }
+    if r.state != StateRole.Candidate && r.state != StateRole.PreCandidate {
+        return
+    }
+    if r.has_unapplied_conf_changes(last_commit + 1u64, r.raft_log.committed + 1u64) {
+        let t: u64 = r.term
+        r.become_follower(t, INVALID_ID)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step Dispatcher & Role-Specific Handlers
+// ---------------------------------------------------------------------------
+
+/// Steps the Raft state machine with a single local or network message `m`.
+pub fn Raft.step<S: Storage>(mut r: Raft<S>, move m: Message) fails { RaftError } {
+    if m.term == 0u64 {
+        // Local message (no term checks).
+    } else if m.term > r.term {
+        if m.msg_type == MessageType.RequestVote || m.msg_type == MessageType.RequestPreVote {
+            let force: bool = is_campaign_transfer_context(m.context.view_of())
+            let in_lease: bool = r.check_quorum
+                && r.leader_id != INVALID_ID
+                && r.election_elapsed < r.election_timeout
+            if !force && in_lease {
+                return
+            }
+        }
+        if m.msg_type == MessageType.RequestPreVote
+            || (m.msg_type == MessageType.RequestPreVoteResponse && !m.reject)
+        {
+            // Never change local term on PreVote request or granted PreVote response.
+        } else if m.msg_type == MessageType.Append
+            || m.msg_type == MessageType.Heartbeat
+            || m.msg_type == MessageType.Snapshot
+        {
+            r.become_follower(m.term, m.from)
+        } else {
+            r.become_follower(m.term, INVALID_ID)
+        }
+    } else if m.term < r.term {
+        if (r.check_quorum || r.pre_vote)
+            && (m.msg_type == MessageType.Heartbeat || m.msg_type == MessageType.Append)
+        {
+            // Notify stale lower-term leader so it steps down instead of hanging partitioned peers.
+            let resp: Message = Message.to_peer(m.from, MessageType.AppendResponse)
+            r.send(move resp)
+        } else if m.msg_type == MessageType.RequestPreVote {
+            // Explicitly reject lower-term PreVote with current term to prevent election livelock.
+            let resp: Message = Message.to_peer(m.from, MessageType.RequestPreVoteResponse)
+            resp.term = r.term
+            resp.reject = true
+            r.send(move resp)
+        }
+        return
+    }
+
+    match m.msg_type {
+        MessageType.Hup => r.hup(false),
+        MessageType.RequestVote | MessageType.RequestPreVote => {
+            let can_vote: bool = (r.vote == m.from)
+                || (r.vote == INVALID_ID && r.leader_id == INVALID_ID)
+                || (m.msg_type == MessageType.RequestPreVote && m.term > r.term)
+            let up_to_date: bool = r.raft_log.is_up_to_date(m.index, m.log_term)
+            let priority_ok: bool = m.index > r.raft_log.last_index() || r.priority <= m.priority
+            if can_vote && up_to_date && priority_ok {
+                let resp: Message = Message.to_peer(m.from, vote_resp_msg_type(m.msg_type))
+                resp.reject = false
+                resp.term = m.term
+                r.send(move resp)
+                if m.msg_type == MessageType.RequestVote {
+                    r.election_elapsed = 0u64
+                    r.vote = m.from
+                }
+            } else {
+                let resp: Message = Message.to_peer(m.from, vote_resp_msg_type(m.msg_type))
+                resp.reject = true
+                resp.term = r.term
+                let cinfo: (u64, u64) = r.raft_log.commit_info()
+                resp.commit = cinfo.0
+                resp.commit_term = cinfo.1
+                r.send(move resp)
+                r.maybe_commit_by_vote(m)
+            }
+        }
+        _ => match r.state {
+            StateRole.PreCandidate | StateRole.Candidate => r.step_candidate(move m)?,
+            StateRole.Follower => r.step_follower(move m)?,
+            StateRole.Leader => r.step_leader(move m)?,
+        },
+    }
+}
+
+priv fn Raft.handle_append_response<S: Storage>(mut r: Raft<S>, m: Message) {
+    let next_probe_index: u64 = m.reject_hint
+    if m.reject && m.log_term > 0u64 {
+        let conflict: (u64, Option<u64>) = r.raft_log.find_conflict_by_term(m.reject_hint, m.log_term)
+        next_probe_index = conflict.0
+    }
+    let idx: u64 = match r.prs.index_of(m.from) {
+        .Some(i) => i,
+        .None => return,
+    }
+    r.prs.peers[idx].progress.recent_active = true
+    r.prs.peers[idx].progress.update_committed(m.commit)
+
+    if m.reject {
+        if r.prs.peers[idx].progress.maybe_decr_to(m.index, next_probe_index, m.request_snapshot) {
+            if r.prs.peers[idx].progress.state == ProgressState.Replicate {
+                r.prs.peers[idx].progress.become_probe()
+            }
+            r.send_append(m.from)
+        }
+        return
+    }
+
+    let old_paused: bool = r.prs.peers[idx].progress.is_paused()
+    if !r.prs.peers[idx].progress.maybe_update(m.index) {
+        return
+    }
+    match r.prs.peers[idx].progress.state {
+        ProgressState.Probe => r.prs.peers[idx].progress.become_replicate(),
+        ProgressState.Snapshot => {
+            if r.prs.peers[idx].progress.is_snapshot_caught_up() {
+                r.prs.peers[idx].progress.become_probe()
+            }
+        }
+        ProgressState.Replicate => r.prs.peers[idx].progress.ins.free_to(m.index),
+    }
+
+    if r.maybe_commit() {
+        if r.should_bcast_commit() {
+            r.bcast_append()
+        }
+    } else if old_paused {
+        r.send_append(m.from)
+    }
+
+    r.send_append_aggressively(m.from)
+
+    match r.lead_transferee {
+        .Some(target) => {
+            if target == m.from {
+                let last_idx: u64 = r.raft_log.last_index()
+                match r.prs.index_of(m.from) {
+                    .Some(ti) => {
+                        if r.prs.peers[ti].progress.matched == last_idx {
+                            r.send_timeout_now(m.from)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn Raft.handle_heartbeat_response<S: Storage>(mut r: Raft<S>, m: Message) {
+    let idx: u64 = match r.prs.index_of(m.from) {
+        .Some(i) => i,
+        .None => return,
+    }
+    r.prs.peers[idx].progress.update_committed(m.commit)
+    r.prs.peers[idx].progress.recent_active = true
+    r.prs.peers[idx].progress.resume()
+    if r.prs.peers[idx].progress.state == ProgressState.Replicate
+        && r.prs.peers[idx].progress.ins.full()
+    {
+        r.prs.peers[idx].progress.ins.free_first_one()
+    }
+    if r.prs.peers[idx].progress.matched < r.raft_log.last_index()
+        || r.prs.peers[idx].progress.pending_request_snapshot != INVALID_INDEX
+    {
+        let _sent: bool = r.maybe_send_append_at(idx, true)
+    }
+
+    if r.read_only.option != ReadOnlyOption.Safe || m.context.is_empty() {
+        return
+    }
+    let has_q: bool = match r.read_only.recv_ack(m.from, m.context.view_of()) {
+        .Some(acks) => r.prs.has_quorum(acks),
+        .None => false,
+    }
+    if !has_q {
+        return
+    }
+    let ready_reads: Vec<ReadIndexStatus> = r.read_only.advance(m.context.view_of())
+    for rs in move ready_reads {
+        match r.handle_ready_read_index(move rs.req, rs.index) {
+            .Some(resp) => r.send(move resp),
+            .None => {}
+        }
+    }
+}
+
+priv fn Raft.handle_transfer_leader<S: Storage>(mut r: Raft<S>, m: Message) {
+    let from: u64 = m.from
+    let idx: u64 = match r.prs.index_of(from) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if sorted_u64_contains(r.prs.conf.learners.view_of(), from) {
+        return
+    }
+    match r.lead_transferee {
+        .Some(last) => {
+            if last == from {
+                return
+            }
+            r.abort_leader_transfer()
+        }
+        .None => {}
+    }
+    if from == r.id {
+        return
+    }
+    r.election_elapsed = 0u64
+    r.lead_transferee = Option.Some(from)
+    if r.prs.peers[idx].progress.matched == r.raft_log.last_index() {
+        r.send_timeout_now(from)
+    } else {
+        let _sent: bool = r.maybe_send_append_at(idx, true)
+    }
+}
+
+priv fn Raft.handle_snapshot_status<S: Storage>(mut r: Raft<S>, m: Message) {
+    let idx: u64 = match r.prs.index_of(m.from) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if r.prs.peers[idx].progress.state != ProgressState.Snapshot {
+        return
+    }
+    if m.reject {
+        r.prs.peers[idx].progress.snapshot_failure()
+    }
+    r.prs.peers[idx].progress.become_probe()
+    r.prs.peers[idx].progress.pause()
+    r.prs.peers[idx].progress.pending_request_snapshot = INVALID_INDEX
+}
+
+priv fn Raft.handle_unreachable<S: Storage>(mut r: Raft<S>, m: Message) {
+    match r.prs.index_of(m.from) {
+        .Some(idx) => {
+            if r.prs.peers[idx].progress.state == ProgressState.Replicate {
+                r.prs.peers[idx].progress.become_probe()
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn Raft.step_leader<S: Storage>(mut r: Raft<S>, move m: Message) fails { RaftError } {
+    match m.msg_type {
+        MessageType.Beat => {
+            r.bcast_heartbeat()
+            return
+        }
+        MessageType.CheckQuorum => {
+            if !r.prs.quorum_recently_active(r.id) {
+                let t: u64 = r.term
+                r.become_follower(t, INVALID_ID)
+            }
+            return
+        }
+        MessageType.Propose => {
+            if m.entries.is_empty() {
+                fail RaftError.ProposalDropped
+            }
+            if !r.prs.contains(r.id) || r.lead_transferee.is_some() {
+                fail RaftError.ProposalDropped
+            }
+            let base_last: u64 = r.raft_log.last_index()
+            for i in 0u64..m.entries.len() {
+                let et: EntryType = m.entries[i].entry_type
+                if et == EntryType.Normal {
+                    continue
+                }
+                let cc_v2: ConfChangeV2 = if et == EntryType.ConfChange {
+                    let cc1_res: Result<ConfChange, CodecError> = try decode_conf_change(m.entries[i].data.view_of())
+                    match cc1_res {
+                        .Ok(c1) => c1.into_v2(),
+                        .Err(_) => fail RaftError.ProposalDropped,
+                    }
+                } else {
+                    let cc2_res: Result<ConfChangeV2, CodecError> = try decode_conf_change_v2(m.entries[i].data.view_of())
+                    match cc2_res {
+                        .Ok(c2) => move c2,
+                        .Err(_) => fail RaftError.ProposalDropped,
+                    }
+                }
+                let ignore_cc: bool = if r.has_pending_conf() {
+                    true
+                } else {
+                    let already_joint: bool = r.prs.conf.is_joint()
+                    let want_leave: bool = cc_v2.changes.is_empty()
+                    (already_joint && !want_leave) || (!already_joint && want_leave)
+                }
+                if !ignore_cc {
+                    r.pending_conf_index = base_last + i + 1u64
+                } else {
+                    m.entries[i] = Entry.new()
+                }
+            }
+            if !r.append_entry(mut m.entries) {
+                fail RaftError.ProposalDropped
+            }
+            r.bcast_append()
+            return
+        }
+        MessageType.ReadIndex => {
+            if !r.commit_to_current_term() {
+                if m.from == INVALID_ID || m.from == r.id {
+                    return
+                }
+                if m.entries.is_empty() {
+                    return
+                }
+                if r.read_only.option == ReadOnlyOption.Safe && m.entries[0u64].data.is_empty() {
+                    return
+                }
+                let _kept: bool = r.pending_read_index_messages.push(move m)
+                return
+            }
+            r.release_pending_read_index_messages()
+            r.handle_read_index(move m)
+            return
+        }
+        MessageType.AppendResponse => r.handle_append_response(m),
+        MessageType.HeartbeatResponse => r.handle_heartbeat_response(m),
+        MessageType.SnapStatus => r.handle_snapshot_status(m),
+        MessageType.Unreachable => r.handle_unreachable(m),
+        MessageType.TransferLeader => r.handle_transfer_leader(m),
+        _ => {}
+    }
+}
+
+priv fn Raft.step_candidate<S: Storage>(mut r: Raft<S>, move m: Message) fails { RaftError } {
+    match m.msg_type {
+        MessageType.Propose => fail RaftError.ProposalDropped,
+        MessageType.Append => {
+            r.become_follower(m.term, m.from)
+            r.handle_append_entries(m)
+        }
+        MessageType.Heartbeat => {
+            r.become_follower(m.term, m.from)
+            r.handle_heartbeat(move m)
+        }
+        MessageType.Snapshot => {
+            r.become_follower(m.term, m.from)
+            r.handle_snapshot(move m)
+        }
+        MessageType.RequestPreVoteResponse | MessageType.RequestVoteResponse => {
+            if (r.state == StateRole.PreCandidate && m.msg_type != MessageType.RequestPreVoteResponse)
+                || (r.state == StateRole.Candidate && m.msg_type != MessageType.RequestVoteResponse)
+            {
+                return
+            }
+            let _res: VoteResult = r.poll(m.from, !m.reject)
+            r.maybe_commit_by_vote(m)
+        }
+        _ => {}
+    }
+}
+
+priv fn Raft.step_follower<S: Storage>(mut r: Raft<S>, move m: Message) fails { RaftError } {
+    match m.msg_type {
+        MessageType.Propose => {
+            if r.leader_id == INVALID_ID || r.disable_proposal_forwarding {
+                fail RaftError.ProposalDropped
+            }
+            m.to = r.leader_id
+            r.send(move m)
+        }
+        MessageType.Append => {
+            r.election_elapsed = 0u64
+            r.leader_id = m.from
+            r.handle_append_entries(m)
+        }
+        MessageType.Heartbeat => {
+            r.election_elapsed = 0u64
+            r.leader_id = m.from
+            r.handle_heartbeat(move m)
+        }
+        MessageType.Snapshot => {
+            r.election_elapsed = 0u64
+            r.leader_id = m.from
+            r.handle_snapshot(move m)
+        }
+        MessageType.TransferLeader => {
+            if r.leader_id == INVALID_ID {
+                return
+            }
+            m.to = r.leader_id
+            r.send(move m)
+        }
+        MessageType.TimeoutNow => {
+            if r.promotable {
+                r.hup(true)
+            }
+        }
+        MessageType.ReadIndex => {
+            if r.leader_id == INVALID_ID {
+                return
+            }
+            m.to = r.leader_id
+            r.send(move m)
+        }
+        MessageType.ReadIndexResp => {
+            if m.entries.len() != 1u64 {
+                return
+            }
+            let read_idx: u64 = m.index
+            let read_term: u64 = m.term
+            let ctx: Vec<u8> = m.entries[0u64].data.clone()
+            r.read_states.push(ReadState { index: read_idx, request_ctx: move ctx })
+            let _ok: bool = r.raft_log.maybe_commit(read_idx, read_term)
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Follower RPC Handlers & Snapshot Restoration
+// ---------------------------------------------------------------------------
+
+priv fn Raft.send_request_snapshot<S: Storage>(mut r: Raft<S>) {
+    let last_idx: u64 = r.raft_log.last_index()
+    let m: Message = Message.to_peer(r.leader_id, MessageType.AppendResponse)
+    m.index = r.raft_log.committed
+    m.reject = true
+    m.reject_hint = last_idx
+    m.request_snapshot = r.pending_request_snapshot
+    m.log_term = r.raft_log.term(last_idx) ?? 0u64
+    r.send(move m)
+}
+
+/// Requests a snapshot from the current leader (follower-only).
+pub fn Raft.request_snapshot<S: Storage>(mut r: Raft<S>) fails { RaftError } {
+    if r.state == StateRole.Leader
+        || r.leader_id == INVALID_ID
+        || r.raft_log.has_unstable_snapshot()
+        || r.pending_request_snapshot != INVALID_INDEX
+    {
+        fail RaftError.RequestSnapshotDropped
+    }
+    let req_idx: u64 = r.raft_log.last_index()
+    let req_term: u64 = r.raft_log.term(req_idx) ?? 0u64
+    if r.term != req_term {
+        fail RaftError.RequestSnapshotDropped
+    }
+    r.pending_request_snapshot = req_idx
+    r.send_request_snapshot()
+}
+
+/// Handles an incoming `Append` RPC on a follower.
+pub fn Raft.handle_append_entries<S: Storage>(mut r: Raft<S>, m: Message) {
+    if r.pending_request_snapshot != INVALID_INDEX {
+        r.send_request_snapshot()
+        return
+    }
+    if m.index < r.raft_log.committed {
+        let resp: Message = Message.to_peer(m.from, MessageType.AppendResponse)
+        resp.index = r.raft_log.committed
+        resp.commit = r.raft_log.committed
+        r.send(move resp)
+        return
+    }
+    let resp: Message = Message.to_peer(m.from, MessageType.AppendResponse)
+    match r.raft_log.maybe_append(m.index, m.log_term, m.commit, m.entries.view_of()) {
+        .Some(res) => {
+            resp.index = res.1
+        }
+        .None => {
+            let last_idx: u64 = r.raft_log.last_index()
+            let hint_start: u64 = if m.index < last_idx { m.index } else { last_idx }
+            let conflict: (u64, Option<u64>) = r.raft_log.find_conflict_by_term(hint_start, m.log_term)
+            resp.index = m.index
+            resp.reject = true
+            resp.reject_hint = conflict.0
+            resp.log_term = conflict.1 ?? 0u64
+        }
+    }
+    resp.commit = r.raft_log.committed
+    r.send(move resp)
+}
+
+/// Handles an incoming `Heartbeat` RPC on a follower.
+pub fn Raft.handle_heartbeat<S: Storage>(mut r: Raft<S>, move m: Message) {
+    r.raft_log.commit_to(m.commit)
+    if r.pending_request_snapshot != INVALID_INDEX {
+        r.send_request_snapshot()
+        return
+    }
+    let resp: Message = Message.to_peer(m.from, MessageType.HeartbeatResponse)
+    resp.context = move m.context
+    resp.commit = r.raft_log.committed
+    r.send(move resp)
+}
+
+priv fn conf_state_contains_peer(cs: ConfState, id: u64) -> bool {
+    for i in 0u64..cs.voters.len() {
+        if cs.voters[i] == id { return true }
+    }
+    for i in 0u64..cs.learners.len() {
+        if cs.learners[i] == id { return true }
+    }
+    for i in 0u64..cs.voters_outgoing.len() {
+        if cs.voters_outgoing[i] == id { return true }
+    }
+    false
+}
+
+/// Restores log and membership configuration from `snap`. Returns `true` if restored.
+pub fn Raft.restore<S: Storage>(mut r: Raft<S>, move snap: Snapshot) -> bool {
+    let snap_index: u64 = snap.metadata.index
+    let snap_term: u64 = snap.metadata.term
+    if snap_index < r.raft_log.committed {
+        return false
+    }
+    if r.state != StateRole.Follower {
+        let next_t: u64 = r.term + 1u64
+        r.become_follower(next_t, INVALID_ID)
+        return false
+    }
+    if !conf_state_contains_peer(snap.metadata.conf_state, r.id) {
+        return false
+    }
+    if r.pending_request_snapshot == INVALID_INDEX && r.raft_log.match_term(snap_index, snap_term) {
+        r.raft_log.commit_to(snap_index)
+        return false
+    }
+    let cs_copy: ConfState = snap.metadata.conf_state.clone()
+    r.raft_log.restore(move snap)
+    r.prs.clear()
+    let last_idx: u64 = r.raft_log.last_index()
+    let _res: Result<(), RaftError> = try confchange_restore(mut r.prs, last_idx, cs_copy)
+    let _new_cs: ConfState = r.post_conf_change()
+    match r.prs.index_of(r.id) {
+        .Some(idx) => {
+            let n: u64 = r.prs.peers[idx].progress.next_idx
+            if n > 0u64 {
+                let _u: bool = r.prs.peers[idx].progress.maybe_update(n - 1u64)
+            }
+        }
+        .None => {}
+    }
+    r.pending_request_snapshot = INVALID_INDEX
+    true
+}
+
+priv fn Raft.handle_snapshot<S: Storage>(mut r: Raft<S>, move m: Message) {
+    let from: u64 = m.from
+    let restored: bool = r.restore(move m.snapshot)
+    let resp: Message = Message.to_peer(from, MessageType.AppendResponse)
+    if restored {
+        resp.index = r.raft_log.last_index()
+    } else {
+        resp.index = r.raft_log.committed
+    }
+    resp.commit = r.raft_log.committed
+    r.send(move resp)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration Changes
+// ---------------------------------------------------------------------------
+
+/// Updates local promotability, commits newly reachable entries, probes newly added peers,
+/// checks pending `ReadIndex` quorums, and aborts invalid leader transfers after a ConfChange.
+pub fn Raft.post_conf_change<S: Storage>(mut r: Raft<S>) -> ConfState {
+    let cs: ConfState = r.prs.conf.to_conf_state()
+    let is_voter: bool = r.prs.conf.voters.contains(r.id)
+    r.promotable = is_voter
+    if !is_voter && r.state == StateRole.Leader {
+        return cs
+    }
+    if r.state != StateRole.Leader || cs.voters.is_empty() {
+        return cs
+    }
+    if r.maybe_commit() {
+        r.bcast_append()
+    } else {
+        let n: u64 = r.prs.peers.len()
+        for i in 0u64..n {
+            if r.prs.peers[i].id != r.id {
+                let _sent: bool = r.maybe_send_append_at(i, false)
+            }
+        }
+    }
+    match r.read_only.last_pending_request_ctx() {
+        .Some(ctx) => {
+            let has_q: bool = match r.read_only.recv_ack(r.id, ctx.view_of()) {
+                .Some(acks) => r.prs.has_quorum(acks),
+                .None => false,
+            }
+            if has_q {
+                let ready_reads: Vec<ReadIndexStatus> = r.read_only.advance(ctx.view_of())
+                for rs in move ready_reads {
+                    match r.handle_ready_read_index(move rs.req, rs.index) {
+                        .Some(resp) => r.send(move resp),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match r.lead_transferee {
+        .Some(target) => {
+            if !r.prs.conf.voters.contains(target) {
+                r.abort_leader_transfer()
+            }
+        }
+        .None => {}
+    }
+    cs
+}
+
+/// Applies a committed `ConfChangeV2` to this node's `ProgressTracker` and returns the updated `ConfState`.
+pub fn Raft.apply_conf_change<S: Storage>(mut r: Raft<S>, cc: ConfChangeV2) -> ConfState fails { RaftError } {
+    let res: (Configuration, Vec<MapChangeEntry>) = if cc.leave_joint() {
+        changer_leave_joint(r.prs)?
+    } else {
+        match cc.enter_joint() {
+            .Some(auto_leave) => changer_enter_joint(r.prs, auto_leave, cc.changes.view_of())?,
+            .None => changer_simple(r.prs, cc.changes.view_of())?,
+        }
+    }
+    let next_idx: u64 = r.raft_log.last_index()
+    r.prs.apply_conf(move res.0, res.1.view_of(), next_idx)
+    r.post_conf_change()
+}

@@ -1,0 +1,825 @@
+/// Protocol & integration tests ported from `tikv/raft-rs/harness/tests/integration_cases/`:
+/// elections, PreVote under partition, split-vote recovery, log replication & fast-reject backoff,
+/// Leader Completeness (Figure 8), CheckQuorum & lease protection, Leader Transfer, Snapshots,
+/// single-step & Joint Consensus ConfChanges, linearizable ReadIndex, flow control, and RawNode lifecycle.
+namespace raft
+
+priv fn elect_leader(mut c: SimCluster, max_ticks: u64) -> u64 {
+    for _ in 0u64..max_ticks {
+        c.tick_all()
+        c.step_until_idle(20u64)
+        match c.leader_id() {
+            .Some(lid) => return lid,
+            .None => {}
+        }
+    }
+    0u64
+}
+
+test "single node raw_node election propose commit apply and read_index" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64])
+    let cfg: Config = Config.new(1u64)
+    cfg.election_tick = 10u64
+    cfg.heartbeat_tick = 1u64
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+
+    assert !rn.has_ready()
+    rn.campaign()?
+    assert rn.raft.state == StateRole.Leader
+    assert rn.raft.term == 1u64
+    assert rn.has_ready()
+
+    // Ready 1: leader no-op entry + HardState + SoftState
+    let rd1: Ready = rn.ready()
+    assert rd1.must_sync
+    assert rd1.entries.len() == 1u64
+    rn.raft.raft_log.store.append(rd1.entries.view_of())?
+    match rd1.hs {
+        .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+    let lr1: LightReady = rn.advance(move rd1)
+    assert lr1.commit_index == Option.Some(1u64)
+    assert lr1.committed_entries.len() == 1u64
+    rn.advance_apply()
+    assert rn.raft.raft_log.applied == 1u64
+
+    // Propose normal entry & verify immediate commit upon persist
+    rn.propose(Vec.new<u8>(), std.bytes.of_str("set k=v"))?
+    let rd2: Ready = rn.ready()
+    assert rd2.entries.len() == 1u64
+    rn.raft.raft_log.store.append(rd2.entries.view_of())?
+    let lr2: LightReady = rn.advance(move rd2)
+    assert lr2.committed_entries.len() == 1u64
+    assert bytes_eq(lr2.committed_entries[0u64].data.view_of(), "set k=v")
+    rn.advance_apply()
+
+    // Singleton ReadIndex completes immediately without heartbeats
+    rn.read_index(std.bytes.of_str("rctx-1"))
+    let rd3: Ready = rn.ready()
+    assert rd3.read_states.len() == 1u64
+    assert rd3.read_states[0u64].index == 2u64
+    assert bytes_eq(rd3.read_states[0u64].request_ctx.view_of(), "rctx-1")
+    let _lr3: LightReady = rn.advance(move rd3)
+}
+
+test "raw_node step rejects local messages and unknown peer responses" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let rn: RawNode<MemStorage> = RawNode.new(Config.new(1u64), move store)?
+
+    let local_types: [MessageType; 5] = [
+        MessageType.Hup,
+        MessageType.Beat,
+        MessageType.Unreachable,
+        MessageType.SnapStatus,
+        MessageType.CheckQuorum,
+    ]
+    for i in 0u64..5u64 {
+        let m: Message = Message.new(local_types[i])
+        assert (try rn.step(move m)) == Result.Err(RaftError.StepLocalMsg)
+    }
+
+    // Response from unknown peer 99 fails StepPeerNotFound
+    let resp: Message = Message.new(MessageType.AppendResponse)
+    resp.from = 99u64
+    assert (try rn.step(move resp)) == Result.Err(RaftError.StepPeerNotFound)
+
+    // Non-response from unknown peer 99 is allowed through step()
+    let req: Message = Message.new(MessageType.Heartbeat)
+    req.from = 99u64
+    req.term = 0u64
+    rn.step(move req)?
+}
+
+test "election 3-node and 5-node clusters with replication and follower forwarding" {
+    let c3: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.default())?
+    let lid3: u64 = elect_leader(mut c3, 60u64)
+    assert lid3 != 0u64
+    assert c3.leader_count() == 1u64
+    c3.verify_invariants()?
+
+    // Propose on leader AND forward a proposal from a follower
+    c3.propose(lid3, std.bytes.of_str("cmd-leader"))?
+    let follower_id: u64 = if lid3 == 1u64 { 2u64 } else { 1u64 }
+    c3.propose(follower_id, std.bytes.of_str("cmd-forwarded"))?
+    c3.step_until_idle(30u64)
+    c3.verify_invariants()?
+
+    // All 3 nodes applied both commands + leader no-op (index 1, 2, 3)
+    for i in 0u64..3u64 {
+        assert c3.nodes[i].node.raft.raft_log.applied == 3u64
+        assert c3.nodes[i].applied_log.len() == 3u64
+    }
+
+    // 5-node cluster with pre_vote + check_quorum
+    let c5: SimCluster = SimCluster.new([1u64, 2u64, 3u64, 4u64, 5u64], SimOptions.hardened(77u64))?
+    let lid5: u64 = elect_leader(mut c5, 80u64)
+    assert lid5 != 0u64
+    assert c5.leader_count() == 1u64
+    for k in 0u64..5u64 {
+        c5.propose(lid5, [k.to_u8()])?
+    }
+    c5.step_until_idle(40u64)
+    c5.verify_invariants()?
+    for i in 0u64..5u64 {
+        assert c5.nodes[i].node.raft.raft_log.committed == 6u64
+    }
+}
+
+test "pre_vote prevents disruptive term bump under network partition" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(101u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    let stable_term: u64 = c.nodes[c.node_index(lid) ?? 0u64].node.raft.term
+
+    // Isolate a follower for many election timeouts
+    let victim: u64 = if lid == 1u64 { 3u64 } else { 1u64 }
+    c.isolate(victim)
+    for _ in 0u64..60u64 {
+        c.tick_all()
+        c.step_until_idle(10u64)
+        c.verify_invariants()?
+    }
+
+    // Isolated follower entered PreCandidate but NEVER incremented its term!
+    let v_idx: u64 = c.node_index(victim) ?? 0u64
+    assert c.nodes[v_idx].node.raft.state == StateRole.PreCandidate
+    assert c.nodes[v_idx].node.raft.term == stable_term
+
+    // Heal partition: original leader stays leader at the EXACT same term!
+    c.heal()
+    c.propose(lid, std.bytes.of_str("after-heal"))?
+    for _ in 0u64..10u64 {
+        c.tick_all()
+        c.step_until_idle(20u64)
+        c.verify_invariants()?
+    }
+    assert c.leader_id() == Option.Some(lid)
+    assert c.nodes[c.node_index(lid) ?? 0u64].node.raft.term == stable_term
+    assert c.nodes[v_idx].node.raft.raft_log.applied >= 2u64
+}
+
+test "split vote recovery via deterministic jitter" {
+    // Force all 3 nodes to start campaigning on the exact same tick (split vote),
+    // then verify deterministic per-node PRNG jitter resolves the tie cleanly.
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.default())?
+    for i in 0u64..3u64 {
+        c.nodes[i].node.raft.set_randomized_election_timeout(10u64)
+    }
+    // Tick 10 times -> all 3 start term 1 simultaneously (each gets only its own vote)
+    for _ in 0u64..10u64 {
+        c.tick_all()
+    }
+    c.step_until_idle(20u64)
+    assert c.leader_id() == Option.None
+
+    // Subsequent ticks use distinct deterministic jittered timeouts and elect a leader cleanly
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    assert c.leader_count() == 1u64
+    c.verify_invariants()?
+}
+
+test "conflicting uncommitted log truncation and fast-reject backoff" {
+    // Build a 3-node cluster where node 3 gets divergent uncommitted entries from an old term,
+    // then rejoins a newer leader and must truncate + match via fast-reject (`find_conflict_by_term`).
+    let cs: ConfState = ConfState.from_voters([1u64, 2u64, 3u64])
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.default())?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("committed-1"))?
+    c.step_until_idle(20u64)
+
+    // Partition old leader `lid` alone; append 5 uncommitted proposals on it (cannot commit alone)
+    c.isolate(lid)
+    for k in 0u64..5u64 {
+        c.propose(lid, std.bytes.of_str("stale-$k"))?
+    }
+    c.step_until_idle(10u64)
+
+    // Majority elects a new leader and commits 3 new entries in a higher term
+    let new_lid: u64 = 0u64
+    for _ in 0u64..60u64 {
+        c.tick_all()
+        c.step_until_idle(15u64)
+        for i in 0u64..3u64 {
+            if c.nodes[i].id != lid && c.nodes[i].node.raft.state == StateRole.Leader {
+                new_lid = c.nodes[i].id
+                break
+            }
+        }
+        if new_lid != 0u64 {
+            break
+        }
+    }
+    assert new_lid != 0u64
+    assert new_lid != lid
+
+    c.propose(new_lid, std.bytes.of_str("winner-1"))?
+    c.propose(new_lid, std.bytes.of_str("winner-2"))?
+    c.propose(new_lid, std.bytes.of_str("winner-3"))?
+    c.step_until_idle(20u64)
+    c.verify_invariants()?
+
+    // Heal old leader: it must step down, truncate its 5 divergent stale entries, and replicate winner-1..3!
+    let _unused_cs: ConfState = move cs
+    c.heal()
+    for _ in 0u64..10u64 {
+        c.tick_all()
+        c.step_until_idle(30u64)
+        c.verify_invariants()?
+    }
+    let old_idx: u64 = c.node_index(lid) ?? 0u64
+    let new_idx: u64 = c.node_index(new_lid) ?? 0u64
+    assert c.nodes[old_idx].node.raft.state == StateRole.Follower
+    assert c.nodes[old_idx].node.raft.raft_log.all_entries() == c.nodes[new_idx].node.raft.raft_log.all_entries()
+    assert c.nodes[old_idx].applied_log == c.nodes[new_idx].applied_log
+}
+
+test "leader completeness raft paper figure 8 commit rule" {
+    // Raft §5.4.2: a leader in term 4 MUST NOT directly commit an entry from term 2 even if
+    // replicated on a majority, until an entry from term 4 is replicated on a majority.
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    store.append([make_entry(1u64, 1u64), make_entry(2u64, 2u64)])?
+    store.set_hard_state(HardState { term: 3u64, vote: 1u64, commit: 1u64 })
+    let cfg: Config = Config.new(1u64)
+    let r: Raft<MemStorage> = Raft.new(cfg, move store)?
+
+    // Become candidate (term 4) and win votes -> becomes leader and appends no-op at index 3 (term 4)
+    r.campaign(CampaignType.Election)
+    let v2: Message = Message.new(MessageType.RequestVoteResponse)
+    v2.from = 2u64
+    v2.to = 1u64
+    v2.term = 4u64
+    v2.reject = false
+    r.step(move v2)?
+    assert r.state == StateRole.Leader
+    assert r.term == 4u64
+    assert r.raft_log.last_index() == 3u64
+    assert r.raft_log.committed == 1u64
+
+    // Follower 2 acks index 2 (term 2) — majority now has index 2, but term(2) == 2 != current term 4!
+    let ack2: Message = Message.new(MessageType.AppendResponse)
+    ack2.from = 2u64
+    ack2.to = 1u64
+    ack2.term = 4u64
+    ack2.index = 2u64
+    r.step(move ack2)?
+    // MUST NOT commit index 2 directly!
+    assert r.raft_log.committed == 1u64
+
+    // Persist index 3 (term 4) on leader and receive ack for index 3 from follower 2
+    r.raft_log.store.append([make_entry(3u64, 4u64)])?
+    r.raft_log.stable_entries(3u64, 4u64)
+    r.on_persist_entries(3u64, 4u64)
+    let ack3: Message = Message.new(MessageType.AppendResponse)
+    ack3.from = 2u64
+    ack3.to = 1u64
+    ack3.term = 4u64
+    ack3.index = 3u64
+    r.step(move ack3)?
+    // Now index 3 (term 4) commits, indirectly committing index 2 as well!
+    assert r.raft_log.committed == 3u64
+}
+
+test "check_quorum leader step-down and follower lease protection" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(202u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let follower_id: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    let f_idx: u64 = c.node_index(follower_id) ?? 0u64
+
+    // While follower is within leader lease, a disruptive RequestVote with higher term is ignored!
+    c.nodes[f_idx].node.raft.election_elapsed = 1u64
+    let old_term: u64 = c.nodes[f_idx].node.raft.term
+    let disrupt: Message = Message.to_peer(follower_id, MessageType.RequestVote)
+    disrupt.from = 99u64
+    disrupt.term = old_term + 10u64
+    disrupt.index = 100u64
+    disrupt.log_term = old_term + 10u64
+    c.nodes[f_idx].node.step(move disrupt)?
+    assert c.nodes[f_idx].node.raft.term == old_term
+    assert c.nodes[f_idx].node.raft.leader_id == lid
+
+    // Isolate the leader: after CheckQuorum triggers, leader MUST step down to Follower!
+    c.isolate(lid)
+    for _ in 0u64..25u64 {
+        c.tick_node(lid)
+        c.step_until_idle(5u64)
+    }
+    assert c.nodes[l_idx].node.raft.state == StateRole.Follower
+    assert c.nodes[l_idx].node.raft.leader_id == INVALID_ID
+}
+
+test "leader transfer with pre_vote and check_quorum bypasses lease and pre_vote" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(303u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("before-transfer"))?
+    c.step_until_idle(30u64)
+
+    let target: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    c.transfer_leader(lid, target)
+
+    // Proposals are rejected while leadership transfer is in flight
+    assert (try c.propose(lid, std.bytes.of_str("blocked"))).is_err()
+
+    // Drive message exchanges (zero election timeout ticks needed — TimeoutNow is immediate!)
+    c.step_until_idle(30u64)
+    c.verify_invariants()?
+    assert c.leader_id() == Option.Some(target)
+
+    // New leader immediately accepts proposals
+    c.propose(target, std.bytes.of_str("after-transfer"))?
+    c.step_until_idle(30u64)
+    c.verify_invariants()?
+    for i in 0u64..3u64 {
+        assert c.nodes[i].node.raft.raft_log.applied >= 4u64
+    }
+}
+
+test "snapshot installation after leader compaction and follower catch-up" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(404u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    let lag_id: u64 = if lid == 3u64 { 2u64 } else { 3u64 }
+    let lag_idx: u64 = c.node_index(lag_id) ?? 0u64
+
+    // Isolate `lag_id` so it misses entries 2..=9
+    c.isolate(lag_id)
+    for k in 1u64..9u64 {
+        c.propose(lid, std.bytes.of_str("entry-$k"))?
+        c.step_until_idle(15u64)
+    }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let compact_at: u64 = c.nodes[l_idx].node.raft.raft_log.applied
+    assert compact_at >= 8u64
+
+    // Create snapshot and compact leader's log so `lag_id` CANNOT catch up via AppendEntries
+    c.compact_node(lid, compact_at, std.bytes.of_str("snapshot-state-v8"))?
+
+    // Heal `lag_id`: leader sends MsgSnapshot, follower installs it, and resumes Append replication!
+    c.heal()
+    for _ in 0u64..15u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    assert c.nodes[lag_idx].last_snapshot_index == compact_at
+    assert bytes_eq(c.nodes[lag_idx].last_snapshot_data.view_of(), "snapshot-state-v8")
+
+    // Propose post-snapshot entry and confirm lagging follower receives and applies it normally
+    c.propose(lid, std.bytes.of_str("post-snap-entry"))?
+    c.step_until_idle(25u64)
+    c.verify_invariants()?
+    assert c.nodes[lag_idx].node.raft.raft_log.applied == compact_at + 1u64
+}
+
+test "conf_change add learner promote voter remove voter and joint auto_leave swap" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(505u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("init"))?
+    c.step_until_idle(25u64)
+
+    // Add node 4 as a Learner
+    let cs_now: ConfState = c.nodes[c.node_index(lid) ?? 0u64].node.raft.prs.conf.to_conf_state()
+    let cfg4: Config = Config.new(4u64)
+    cfg4.election_tick = 10u64
+    cfg4.heartbeat_tick = 1u64
+    cfg4.pre_vote = true
+    cfg4.check_quorum = true
+    c.add_node(move cfg4, cs_now)?
+
+    c.propose_conf_change(lid, ConfChange.new(ConfChangeType.AddLearnerNode, 4u64))?
+    for _ in 0u64..10u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    let idx4: u64 = c.node_index(4u64) ?? 0u64
+    assert !c.nodes[idx4].node.raft.promotable
+    assert sorted_u64_contains(c.nodes[c.node_index(lid) ?? 0u64].node.raft.prs.conf.learners.view_of(), 4u64)
+    assert c.nodes[idx4].node.raft.raft_log.applied >= 3u64
+
+    // Promote node 4 from Learner to Voter
+    c.propose_conf_change(lid, ConfChange.new(ConfChangeType.AddNode, 4u64))?
+    for _ in 0u64..10u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    assert c.nodes[idx4].node.raft.promotable
+    assert c.nodes[c.node_index(lid) ?? 0u64].node.raft.prs.conf.voters.incoming.contains(4u64)
+
+    // Joint Consensus V2 with Auto transition (auto_leave = true): add node 5 AND remove node 3 atomically!
+    let cs4: ConfState = c.nodes[c.node_index(lid) ?? 0u64].node.raft.prs.conf.to_conf_state()
+    let cfg5: Config = Config.new(5u64)
+    cfg5.election_tick = 10u64
+    cfg5.heartbeat_tick = 1u64
+    cfg5.pre_vote = true
+    cfg5.check_quorum = true
+    c.add_node(move cfg5, cs4)?
+
+    let remove_id: u64 = if lid == 3u64 { 2u64 } else { 3u64 }
+    let cc_joint: ConfChangeV2 = ConfChangeV2.new(
+        ConfChangeTransition.Auto,
+        [
+            ConfChangeSingle.new(ConfChangeType.AddNode, 5u64),
+            ConfChangeSingle.new(ConfChangeType.RemoveNode, remove_id),
+        ],
+        Vec.new<u8>(),
+    )
+    c.propose_conf_change_v2(lid, cc_joint)?
+    for _ in 0u64..15u64 {
+        c.tick_all()
+        c.step_until_idle(30u64)
+        c.verify_invariants()?
+    }
+
+    // Joint config auto-left cleanly! Node 5 is voter, `remove_id` is gone, not joint anymore.
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    assert !c.nodes[l_idx].node.raft.prs.conf.is_joint()
+    assert c.nodes[l_idx].node.raft.prs.conf.voters.incoming.contains(5u64)
+    assert !c.nodes[l_idx].node.raft.prs.conf.voters.incoming.contains(remove_id)
+}
+
+test "linearizable read_index safe forwarded and lease_based" {
+    // 1. ReadOnlySafe from leader AND forwarded from follower
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(606u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("val-1"))?
+    c.step_until_idle(25u64)
+
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let f_id: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    let f_idx: u64 = c.node_index(f_id) ?? 0u64
+    let expected_idx: u64 = c.nodes[l_idx].node.raft.raft_log.committed
+
+    c.read_index(lid, std.bytes.of_str("read-leader"))
+    c.read_index(f_id, std.bytes.of_str("read-follower"))
+    c.step_until_idle(25u64)
+
+    assert c.nodes[l_idx].read_states.len() == 1u64
+    assert c.nodes[l_idx].read_states[0u64].index == expected_idx
+    assert bytes_eq(c.nodes[l_idx].read_states[0u64].request_ctx.view_of(), "read-leader")
+
+    assert c.nodes[f_idx].read_states.len() == 1u64
+    assert c.nodes[f_idx].read_states[0u64].index == expected_idx
+    assert bytes_eq(c.nodes[f_idx].read_states[0u64].request_ctx.view_of(), "read-follower")
+
+    // 2. ReadOnlyLeaseBased responds immediately without heartbeat confirmation
+    let cs: ConfState = ConfState.from_voters([1u64, 2u64, 3u64])
+    let cfgs: Vec<Config> = Vec.new<Config>()
+    for id in 1u64..4u64 {
+        let cfg: Config = Config.new(id)
+        cfg.election_tick = 10u64
+        cfg.heartbeat_tick = 1u64
+        cfg.check_quorum = true
+        cfg.read_only_option = ReadOnlyOption.LeaseBased
+        cfgs.push(move cfg)
+    }
+    let cl: SimCluster = SimCluster.new_with_configs(move cfgs, cs)?
+    let llid: u64 = elect_leader(mut cl, 60u64)
+    assert llid != 0u64
+    let ll_idx: u64 = cl.node_index(llid) ?? 0u64
+    cl.nodes[ll_idx].node.read_index(std.bytes.of_str("lease-read"))
+    // Ready immediately on leader without sending any network heartbeat!
+    assert cl.nodes[ll_idx].node.raft.read_states.len() == 1u64
+    assert bytes_eq(cl.nodes[ll_idx].node.raft.read_states[0u64].request_ctx.view_of(), "lease-read")
+}
+
+test "disable_proposal_forwarding and max_uncommitted_size backpressure" {
+    let cs: ConfState = ConfState.from_voters([1u64, 2u64, 3u64])
+    let cfgs: Vec<Config> = Vec.new<Config>()
+    for id in 1u64..4u64 {
+        let cfg: Config = Config.new(id)
+        cfg.election_tick = 10u64
+        cfg.heartbeat_tick = 1u64
+        cfg.disable_proposal_forwarding = true
+        cfg.max_size_per_msg = 64u64
+        cfg.max_uncommitted_size = 64u64
+        cfgs.push(move cfg)
+    }
+    let c: SimCluster = SimCluster.new_with_configs(move cfgs, cs)?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+
+    let f_id: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    // Follower rejects proposal when forwarding is disabled
+    assert (try c.propose(f_id, std.bytes.of_str("drop-me"))) == Result.Err(RaftError.ProposalDropped)
+
+    // Partition leader so proposals remain uncommitted; 1st 40-byte proposal fits, 2nd 40-byte exceeds 64B cap!
+    c.isolate(lid)
+    let p40: Vec<u8> = Vec.filled<u8>(40u64, 65u8)
+    c.propose(lid, p40.clone())?
+    assert (try c.propose(lid, move p40)) == Result.Err(RaftError.ProposalDropped)
+}
+
+test "flow control inflights full unblocked by heartbeat response and report_unreachable" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let cfg: Config = Config.new(1u64)
+    cfg.max_inflight_msgs = 2u64
+    cfg.max_size_per_msg = 0u64
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+    rn.campaign()?
+
+    // Grant vote from 2 -> becomes leader
+    let v2: Message = Message.new(MessageType.RequestVoteResponse)
+    v2.from = 2u64
+    v2.to = 1u64
+    v2.term = 1u64
+    rn.step(move v2)?
+    assert rn.raft.state == StateRole.Leader
+    let rd: Ready = rn.ready()
+    rn.raft.raft_log.store.append(rd.entries.view_of())?
+    match rd.hs {
+        .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+    let _lr: LightReady = rn.advance(move rd)
+
+    // Ack from 2 moves peer 2 to Replicate
+    let a2: Message = Message.new(MessageType.AppendResponse)
+    a2.from = 2u64
+    a2.to = 1u64
+    a2.term = 1u64
+    a2.index = 1u64
+    rn.step(move a2)?
+    let p2_idx: u64 = rn.raft.prs.index_of(2u64) ?? 0u64
+    assert rn.raft.prs.peers[p2_idx].progress.state == ProgressState.Replicate
+
+    // Propose 2 entries -> fills inflights window (cap = 2)
+    rn.propose(Vec.new<u8>(), std.bytes.of_str("m1"))?
+    rn.propose(Vec.new<u8>(), std.bytes.of_str("m2"))?
+    assert rn.raft.prs.peers[p2_idx].progress.ins.full()
+
+    // HeartbeatResponse frees first inflight slot to unblock progress!
+    let hb: Message = Message.new(MessageType.HeartbeatResponse)
+    hb.from = 2u64
+    hb.to = 1u64
+    hb.term = 1u64
+    rn.step(move hb)?
+    assert !rn.raft.prs.peers[p2_idx].progress.ins.full()
+
+    // report_unreachable downgrades Replicate -> Probe
+    rn.report_unreachable(2u64)
+    assert rn.raft.prs.peers[p2_idx].progress.state == ProgressState.Probe
+}
+
+test "async ready persistence flow advance_append_async and on_persist_ready" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64])
+    let rn: RawNode<MemStorage> = RawNode.new(Config.new(1u64), move store)?
+    rn.campaign()?
+
+    let rd: Ready = rn.ready()
+    let rd_num: u64 = rd.number
+    rn.raft.raft_log.store.append(rd.entries.view_of())?
+    match rd.hs {
+        .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+    rn.advance_append_async(move rd)
+    // Not yet persisted in RaftLog until on_persist_ready is called
+    assert rn.raft.raft_log.persisted == 0u64
+
+    rn.on_persist_ready(rd_num)
+    assert rn.raft.raft_log.persisted == 1u64
+    assert rn.raft.raft_log.committed == 1u64
+    assert rn.has_ready()
+    let rd2: Ready = rn.ready()
+    assert rd2.committed_entries().len == 1u64
+    let _lr2: LightReady = rn.advance(move rd2)
+    assert rn.raft.raft_log.applied == 1u64
+}
+
+test "joint explicit conf_change with voter demotion to learner and explicit leave" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(707u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    c.propose(lid, std.bytes.of_str("pre-joint"))?
+    c.step_until_idle(25u64)
+
+    let target_demote: u64 = if lid == 3u64 { 2u64 } else { 3u64 }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let cs_now: ConfState = c.nodes[l_idx].node.raft.prs.conf.to_conf_state()
+    let cfg4: Config = Config.new(4u64)
+    cfg4.election_tick = 10u64
+    cfg4.heartbeat_tick = 1u64
+    cfg4.pre_vote = true
+    cfg4.check_quorum = true
+    c.add_node(move cfg4, cs_now)?
+
+    // Explicit joint transition: add voter 4 and demote `target_demote` to learner (staged in learners_next)
+    let cc_enter: ConfChangeV2 = ConfChangeV2.new(
+        ConfChangeTransition.Explicit,
+        [
+            ConfChangeSingle.new(ConfChangeType.AddNode, 4u64),
+            ConfChangeSingle.new(ConfChangeType.AddLearnerNode, target_demote),
+        ],
+        Vec.new<u8>(),
+    )
+    c.propose_conf_change_v2(lid, cc_enter)?
+    for _ in 0u64..12u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+
+    // Must REMAIN in joint state because transition was Explicit (auto_leave == false)!
+    assert c.nodes[l_idx].node.raft.prs.conf.is_joint()
+    assert !c.nodes[l_idx].node.raft.prs.conf.auto_leave
+    assert sorted_u64_contains(c.nodes[l_idx].node.raft.prs.conf.learners_next.view_of(), target_demote)
+
+    // Propose explicit empty ConfChangeV2 to leave joint configuration
+    c.propose_conf_change_v2(lid, ConfChangeV2.empty())?
+    for _ in 0u64..12u64 {
+        c.tick_all()
+        c.step_until_idle(25u64)
+        c.verify_invariants()?
+    }
+    assert !c.nodes[l_idx].node.raft.prs.conf.is_joint()
+    assert c.nodes[l_idx].node.raft.prs.conf.voters.incoming.contains(4u64)
+    assert sorted_u64_contains(c.nodes[l_idx].node.raft.prs.conf.learners.view_of(), target_demote)
+    assert c.nodes[l_idx].node.raft.prs.conf.learners_next.is_empty()
+}
+
+test "postponed follower read_index before leader commits in current term" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let cfg: Config = Config.new(1u64)
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+    rn.campaign()?
+
+    // Win vote from 2 -> becomes leader in term 1, appends no-op at index 1 (NOT committed yet!)
+    let v2: Message = Message.new(MessageType.RequestVoteResponse)
+    v2.from = 2u64
+    v2.to = 1u64
+    v2.term = 1u64
+    rn.step(move v2)?
+    assert rn.raft.state == StateRole.Leader
+    assert !rn.raft.commit_to_current_term()
+
+    // Forwarded MsgReadIndex from follower 2 arrives BEFORE term-1 no-op commits -> postponed!
+    let ri: Message = Message.new(MessageType.ReadIndex)
+    ri.from = 2u64
+    ri.to = 1u64
+    ri.entries.push(Entry.normal(0u64, 0u64, std.bytes.of_str("deferred-ctx")))
+    rn.step(move ri)?
+    assert rn.raft.pending_read_index_messages.len() == 1u64
+
+    // Persist index 1 and receive AppendResponse from follower 2 -> index 1 commits & releases postponed ReadIndex!
+    let rd: Ready = rn.ready()
+    rn.raft.raft_log.store.append(rd.entries.view_of())?
+    match rd.hs {
+        .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+    let _lr: LightReady = rn.advance(move rd)
+
+    let ack2: Message = Message.new(MessageType.AppendResponse)
+    ack2.from = 2u64
+    ack2.to = 1u64
+    ack2.term = 1u64
+    ack2.index = 1u64
+    rn.step(move ack2)?
+    assert rn.raft.commit_to_current_term()
+    assert rn.raft.pending_read_index_messages.is_empty()
+    assert rn.raft.read_only.pending_read_count() == 1u64
+
+    // HeartbeatResponse from follower 2 completes quorum -> ReadIndexResp queued to peer 2!
+    let hb2: Message = Message.new(MessageType.HeartbeatResponse)
+    hb2.from = 2u64
+    hb2.to = 1u64
+    hb2.term = 1u64
+    hb2.context = std.bytes.of_str("deferred-ctx")
+    rn.step(move hb2)?
+    assert rn.raft.read_only.pending_read_count() == 0u64
+    let found_resp: bool = for i in 0u64..rn.raft.msgs.len() {
+        if rn.raft.msgs[i].msg_type == MessageType.ReadIndexResp && rn.raft.msgs[i].to == 2u64 {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_resp
+}
+
+test "snapshot failure retry and follower request_snapshot" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(808u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    let fid: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+    let f_idx: u64 = c.node_index(fid) ?? 0u64
+
+    // Commit 3 entries then snapshot leader
+    c.propose(lid, std.bytes.of_str("s1"))?
+    c.propose(lid, std.bytes.of_str("s2"))?
+    c.step_until_idle(25u64)
+    let snap_at: u64 = c.nodes[l_idx].node.raft.raft_log.applied
+    c.compact_node(lid, snap_at, std.bytes.of_str("req-snap-payload"))?
+
+    // Leader refuses request_snapshot; follower succeeds!
+    assert (try c.nodes[l_idx].node.request_snapshot()) == Result.Err(RaftError.RequestSnapshotDropped)
+    c.nodes[f_idx].node.request_snapshot()?
+    c.step_until_idle(30u64)
+    c.verify_invariants()?
+    assert c.nodes[f_idx].last_snapshot_index == snap_at
+    assert bytes_eq(c.nodes[f_idx].last_snapshot_data.view_of(), "req-snap-payload")
+
+    // Also test explicit report_snapshot(Failure) transitions peer back to Probe & paused
+    let p_slot: u64 = c.nodes[l_idx].node.raft.prs.index_of(fid) ?? 0u64
+    c.nodes[l_idx].node.raft.prs.peers[p_slot].progress.become_snapshot(snap_at)
+    c.nodes[l_idx].node.report_snapshot(fid, SnapshotStatus.Failure)
+    assert c.nodes[l_idx].node.raft.prs.peers[p_slot].progress.state == ProgressState.Probe
+    assert c.nodes[l_idx].node.raft.prs.peers[p_slot].progress.paused
+    assert c.nodes[l_idx].node.raft.prs.peers[p_slot].progress.pending_snapshot == 0u64
+}
+
+test "raw_node restart from persisted storage and snapshot" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let snap: Snapshot = Snapshot.new(
+        5u64,
+        2u64,
+        ConfState.from_voters([1u64, 2u64, 3u64]),
+        std.bytes.of_str("persisted-snap"),
+    )
+    store.apply_snapshot(move snap)?
+    store.append([make_entry_data(6u64, 2u64, "after-snap")])?
+    store.set_hard_state(HardState { term: 2u64, vote: 1u64, commit: 6u64 })
+
+    let cfg: Config = Config.new(1u64)
+    cfg.applied = 5u64
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+    assert rn.raft.term == 2u64
+    assert rn.raft.vote == 1u64
+    assert rn.raft.raft_log.committed == 6u64
+    assert rn.raft.raft_log.applied == 5u64
+    assert rn.has_ready()
+
+    let rd: Ready = rn.ready()
+    assert rd.committed_entries().len == 1u64
+    assert rd.committed_entries()[0u64].index == 6u64
+    assert bytes_eq(rd.committed_entries()[0u64].data.view_of(), "after-snap")
+    let _lr: LightReady = rn.advance(move rd)
+    assert rn.raft.raft_log.applied == 6u64
+}
+
+test "election priority tie-breaker favors higher priority candidate" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let cfg: Config = Config.new(1u64)
+    cfg.priority = 10i64
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+
+    // Vote request with equal log index & lower priority (5 < 10) is rejected
+    let low_req: Message = Message.to_peer(1u64, MessageType.RequestVote)
+    low_req.from = 2u64
+    low_req.term = 1u64
+    low_req.index = 0u64
+    low_req.log_term = 0u64
+    low_req.priority = 5i64
+    rn.step(move low_req)?
+    assert rn.raft.msgs.len() == 1u64
+    assert rn.raft.msgs[0u64].reject
+
+    // Vote request with equal log index & higher priority (20 >= 10) is granted
+    rn.raft.msgs.clear()
+    let hi_req: Message = Message.to_peer(1u64, MessageType.RequestVote)
+    hi_req.from = 3u64
+    hi_req.term = 1u64
+    hi_req.index = 0u64
+    hi_req.log_term = 0u64
+    hi_req.priority = 20i64
+    rn.step(move hi_req)?
+    assert rn.raft.msgs.len() == 1u64
+    assert !rn.raft.msgs[0u64].reject
+    assert rn.raft.vote == 3u64
+}
+
+test "leader transfer aborts cleanly on election timeout when target isolated" {
+    let c: SimCluster = SimCluster.new([1u64, 2u64, 3u64], SimOptions.hardened(909u64))?
+    let lid: u64 = elect_leader(mut c, 60u64)
+    assert lid != 0u64
+    let target: u64 = if lid == 1u64 { 2u64 } else { 1u64 }
+    let l_idx: u64 = c.node_index(lid) ?? 0u64
+
+    c.isolate(target)
+    c.transfer_leader(lid, target)
+    assert c.nodes[l_idx].node.raft.lead_transferee == Option.Some(target)
+    // Proposals blocked while transfer is active
+    assert (try c.propose(lid, std.bytes.of_str("blocked"))).is_err()
+
+    // Advance one full election_timeout (10 ticks) -> transfer aborts automatically!
+    for _ in 0u64..12u64 {
+        c.tick_all()
+        c.step_until_idle(10u64)
+        c.verify_invariants()?
+    }
+    assert c.nodes[l_idx].node.raft.lead_transferee == Option.None
+    // Proposals resume normally on leader!
+    c.propose(lid, std.bytes.of_str("resumed-after-abort"))?
+    c.step_until_idle(20u64)
+    c.verify_invariants()?
+}

@@ -1,0 +1,274 @@
+/// Unit tests for `Config`, `MemStorage`, `Unstable`, and `RaftLog`.
+namespace raft
+
+priv fn make_entry(index: u64, term: u64) -> Entry {
+    Entry.normal(term, index, Vec.new<u8>())
+}
+
+priv fn make_entry_data(index: u64, term: u64, payload: str) -> Entry {
+    Entry.normal(term, index, std.bytes.of_str(payload))
+}
+
+test "config validation rules" {
+    let ok_cfg: Config = Config.new(1u64)
+    ok_cfg.validate()?
+
+    // Invalid ID = 0
+    let c0: Config = Config.new(0u64)
+    assert (try c0.validate()).is_err()
+
+    // heartbeat_tick = 0
+    let c1: Config = Config.new(1u64)
+    c1.heartbeat_tick = 0u64
+    assert (try c1.validate()).is_err()
+
+    // election_tick <= heartbeat_tick
+    let c2: Config = Config.new(1u64)
+    c2.election_tick = 2u64
+    c2.heartbeat_tick = 2u64
+    assert (try c2.validate()).is_err()
+
+    // min_election_tick < election_tick
+    let c3: Config = Config.new(1u64)
+    c3.election_tick = 10u64
+    c3.min_election_tick = 5u64
+    assert (try c3.validate()).is_err()
+
+    // min_election_tick >= max_election_tick
+    let c4: Config = Config.new(1u64)
+    c4.election_tick = 10u64
+    c4.min_election_tick = 15u64
+    c4.max_election_tick = 15u64
+    assert (try c4.validate()).is_err()
+
+    // max_inflight_msgs = 0
+    let c5: Config = Config.new(1u64)
+    c5.max_inflight_msgs = 0u64
+    assert (try c5.validate()).is_err()
+
+    // LeaseBased without check_quorum
+    let c6: Config = Config.new(1u64)
+    c6.read_only_option = ReadOnlyOption.LeaseBased
+    c6.check_quorum = false
+    assert (try c6.validate()).is_err()
+
+    // LeaseBased with check_quorum succeeds
+    c6.check_quorum = true
+    c6.validate()?
+
+    // max_uncommitted_size < max_size_per_msg
+    let c7: Config = Config.new(1u64)
+    c7.max_size_per_msg = 100u64
+    c7.max_uncommitted_size = 50u64
+    assert (try c7.validate()).is_err()
+}
+
+test "mem_storage term entries compact append and snapshot" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    assert Storage.first_index(store)? == 1u64
+    assert Storage.last_index(store)? == 0u64
+    assert Storage.term(store, 0u64)? == 0u64
+
+    let batch: Vec<Entry> = [
+        make_entry_data(1u64, 1u64, "a"),
+        make_entry_data(2u64, 1u64, "bb"),
+        make_entry_data(3u64, 2u64, "ccc"),
+        make_entry_data(4u64, 2u64, "dddd"),
+    ]
+    store.append(batch.view_of())?
+    assert Storage.first_index(store)? == 1u64
+    assert Storage.last_index(store)? == 4u64
+    assert Storage.term(store, 1u64)? == 1u64
+    assert Storage.term(store, 3u64)? == 2u64
+    assert Storage.term(store, 4u64)? == 2u64
+
+    // Out-of-bounds term fails Unavailable
+    let t5: Result<u64, RaftError> = try Storage.term(store, 5u64)
+    assert t5 == Result.Err(RaftError.Store { err: StorageError.Unavailable })
+
+    // entries with max_size = 0 still returns at least 1 entry
+    let one: Vec<Entry> = Storage.entries(store, 2u64, 5u64, 0u64)?
+    assert one.len() == 1u64
+    assert one[0u64].index == 2u64
+
+    // entries bounded by exact size of two entries
+    let limit2: u64 = batch[1u64].approx_size() + batch[2u64].approx_size()
+    let two: Vec<Entry> = Storage.entries(store, 2u64, 5u64, limit2)?
+    assert two.len() == 2u64
+    assert two[0u64].index == 2u64
+    assert two[1u64].index == 3u64
+
+    // Overwrite conflicting suffix on append
+    let overwrite: Vec<Entry> = [make_entry_data(3u64, 3u64, "new3")]
+    store.append(overwrite.view_of())?
+    assert Storage.last_index(store)? == 3u64
+    assert Storage.term(store, 3u64)? == 3u64
+
+    // Create snapshot & compact
+    let snap: Snapshot = store.create_snapshot(2u64, Option.None, std.bytes.of_str("snap-state-2"))?
+    assert snap.metadata.index == 2u64
+    assert snap.metadata.term == 1u64
+    assert bytes_eq(snap.data.view_of(), "snap-state-2")
+
+    store.compact(3u64)?
+    assert Storage.first_index(store)? == 3u64
+    assert Storage.last_index(store)? == 3u64
+    // Predecessor anchor term(first_index - 1) = term(2) is preserved!
+    assert Storage.term(store, 2u64)? == 1u64
+    // Older index 1 is compacted
+    let t1: Result<u64, RaftError> = try Storage.term(store, 1u64)
+    assert t1 == Result.Err(RaftError.Store { err: StorageError.Compacted })
+
+    // Snapshot retrieval returns saved payload & metadata
+    let got_snap: Snapshot = Storage.snapshot(store, 0u64, 2u64)?
+    assert got_snap.metadata.index == 2u64
+    assert bytes_eq(got_snap.data.view_of(), "snap-state-2")
+
+    // Apply newer snapshot clears log & rejects older snapshot
+    let newer: Snapshot = Snapshot.new(
+        10u64,
+        4u64,
+        ConfState.from_voters([1u64, 2u64, 3u64]),
+        std.bytes.of_str("snap-10"),
+    )
+    store.apply_snapshot(move newer)?
+    assert Storage.first_index(store)? == 11u64
+    assert Storage.last_index(store)? == 10u64
+    assert Storage.term(store, 10u64)? == 4u64
+
+    let older: Snapshot = Snapshot.new(
+        5u64,
+        2u64,
+        ConfState.from_voters([1u64, 2u64, 3u64]),
+        Vec.new<u8>(),
+    )
+    let bad_apply: Result<(), RaftError> = try store.apply_snapshot(move older)
+    assert bad_apply == Result.Err(RaftError.Store { err: StorageError.SnapshotOutOfDate })
+}
+
+test "unstable log operations" {
+    let u: Unstable = Unstable.new(5u64)
+    assert u.maybe_first_index() == Option.None
+    assert u.maybe_last_index() == Option.None
+    assert u.maybe_term(5u64) == Option.None
+
+    let e1: Vec<Entry> = [make_entry(5u64, 1u64), make_entry(6u64, 1u64), make_entry(7u64, 2u64)]
+    u.truncate_and_append(e1.view_of())
+    assert u.maybe_last_index() == Option.Some(7u64)
+    assert u.maybe_term(5u64) == Option.Some(1u64)
+    assert u.maybe_term(7u64) == Option.Some(2u64)
+    assert u.maybe_term(8u64) == Option.None
+    assert u.maybe_term(4u64) == Option.None
+
+    // Truncate in the middle (index 6)
+    let e2: Vec<Entry> = [make_entry(6u64, 3u64), make_entry(7u64, 3u64)]
+    u.truncate_and_append(e2.view_of())
+    assert u.entries.len() == 3u64
+    assert u.maybe_term(5u64) == Option.Some(1u64)
+    assert u.maybe_term(6u64) == Option.Some(3u64)
+    assert u.maybe_term(7u64) == Option.Some(3u64)
+
+    // Truncate before offset (index 4)
+    let e3: Vec<Entry> = [make_entry(4u64, 4u64), make_entry(5u64, 4u64)]
+    u.truncate_and_append(e3.view_of())
+    assert u.offset == 4u64
+    assert u.entries.len() == 2u64
+    assert u.maybe_term(4u64) == Option.Some(4u64)
+    assert u.maybe_term(5u64) == Option.Some(4u64)
+
+    // Stable entries advances offset
+    u.stable_entries(5u64, 4u64)
+    assert u.offset == 6u64
+    assert u.entries.is_empty()
+
+    // Restore snapshot sets offset = snap.index + 1 and maybe_first/last/term
+    let snap: Snapshot = Snapshot.new(12u64, 5u64, ConfState.from_voters([1u64]), Vec.new<u8>())
+    u.restore(move snap)
+    assert u.offset == 13u64
+    assert u.maybe_first_index() == Option.Some(13u64)
+    assert u.maybe_last_index() == Option.Some(12u64)
+    assert u.maybe_term(12u64) == Option.Some(5u64)
+    assert u.maybe_term(11u64) == Option.None
+    u.stable_snap(12u64)
+    assert u.snapshot.is_none()
+}
+
+test "raft_log find_conflict find_conflict_by_term maybe_append and persistence boundary" {
+    let store: MemStorage = MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let init_ents: Vec<Entry> = [make_entry(1u64, 1u64), make_entry(2u64, 2u64), make_entry(3u64, 3u64)]
+    store.append(init_ents.view_of())?
+
+    let log: RaftLog<MemStorage> = RaftLog.new(move store, 0u64)?
+    assert log.first_index() == 1u64
+    assert log.last_index() == 3u64
+    assert log.last_term() == 3u64
+    assert log.persisted == 3u64
+    assert log.committed == 0u64
+
+    // find_conflict
+    let same: Vec<Entry> = [make_entry(1u64, 1u64), make_entry(2u64, 2u64), make_entry(3u64, 3u64)]
+    assert log.find_conflict(same.view_of()) == 0u64
+
+    let ext: Vec<Entry> = [make_entry(2u64, 2u64), make_entry(3u64, 3u64), make_entry(4u64, 4u64)]
+    assert log.find_conflict(ext.view_of()) == 4u64
+
+    let conflict: Vec<Entry> = [make_entry(2u64, 2u64), make_entry(3u64, 4u64)]
+    assert log.find_conflict(conflict.view_of()) == 3u64
+
+    // find_conflict_by_term
+    let c1: (u64, Option<u64>) = log.find_conflict_by_term(3u64, 2u64)
+    assert c1.0 == 2u64
+    assert c1.1 == Option.Some(2u64)
+
+    let c2: (u64, Option<u64>) = log.find_conflict_by_term(3u64, 1u64)
+    assert c2.0 == 1u64
+    assert c2.1 == Option.Some(1u64)
+
+    // is_up_to_date
+    assert !log.is_up_to_date(10u64, 2u64)
+    assert !log.is_up_to_date(2u64, 3u64)
+    assert log.is_up_to_date(3u64, 3u64)
+    assert log.is_up_to_date(4u64, 3u64)
+    assert log.is_up_to_date(1u64, 4u64)
+
+    // maybe_append rejects mismatched prev_term
+    let rej: Option<(u64, u64)> = log.maybe_append(3u64, 99u64, 3u64, [make_entry(4u64, 4u64)])
+    assert rej == Option.None
+
+    // maybe_append accepts matching prev_term, appends to unstable, and advances committed
+    let app: Option<(u64, u64)> = log.maybe_append(
+        2u64,
+        2u64,
+        4u64,
+        [make_entry_data(3u64, 4u64, "x"), make_entry_data(4u64, 4u64, "y")],
+    )
+    assert app == Option.Some((3u64, 4u64))
+    // persisted rolled back to conflict_idx - 1 = 2 because entry 3 was overwritten!
+    assert log.persisted == 2u64
+    assert log.committed == 4u64
+    assert log.last_index() == 4u64
+    assert log.last_term() == 4u64
+
+    // next_entries respects persisted boundary (only entries 1..=2 are persisted so far)
+    let ready_ents: Vec<Entry> = log.next_entries(NO_LIMIT)
+    assert ready_ents.len() == 2u64
+    assert ready_ents[0u64].index == 1u64
+    assert ready_ents[1u64].index == 2u64
+
+    // Slice across storage + unstable boundary
+    let all: Vec<Entry> = log.slice(1u64, 5u64, NO_LIMIT)?
+    assert all.len() == 4u64
+    assert all[2u64].term == 4u64
+    assert all[3u64].term == 4u64
+
+    // Persist unstable entries into store, stable them, and advance persisted
+    let uents: Vec<Entry> = log.unstable.entries.clone()
+    log.store.append(uents.view_of())?
+    log.stable_entries(4u64, 4u64)
+    assert log.maybe_persist(4u64, 4u64)
+    assert log.persisted == 4u64
+
+    // Now all 4 committed entries are exposed
+    let ready_all: Vec<Entry> = log.next_entries(NO_LIMIT)
+    assert ready_all.len() == 4u64
+}

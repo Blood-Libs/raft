@@ -1,0 +1,345 @@
+/// Unit & property tests for `Inflights`, `Progress`, `MajorityConfig`, `JointConfig`,
+/// `ProgressTracker`, `Changer`, and deterministic binary `codec`.
+namespace raft
+
+test "inflights ring buffer add wrap free_to and dynamic set_cap" {
+    let ins: Inflights = Inflights.new(4u64)
+    assert !ins.full()
+    assert ins.count() == 0u64
+
+    ins.add(10u64)
+    ins.add(20u64)
+    ins.add(30u64)
+    ins.add(40u64)
+    assert ins.full()
+    assert ins.count() == 4u64
+
+    // Free first two (10, 20), causing wrap-around on subsequent adds
+    ins.free_to(25u64)
+    assert !ins.full()
+    assert ins.count() == 2u64
+
+    ins.add(50u64)
+    ins.add(60u64)
+    assert ins.full()
+    assert ins.count() == 4u64
+
+    // free_first_one pops 30
+    ins.free_first_one()
+    assert ins.count() == 3u64
+    assert !ins.full()
+
+    // Grow capacity while wrapped preserves order
+    ins.set_cap(6u64)
+    assert ins.cap() == 6u64
+    assert ins.count() == 3u64
+    ins.add(70u64)
+    ins.add(80u64)
+    ins.add(90u64)
+    assert ins.full()
+
+    // Deferred shrink while non-empty marks full immediately and applies once drained
+    ins.set_cap(2u64)
+    assert ins.full()
+    ins.free_to(90u64)
+    assert ins.count() == 0u64
+    assert ins.cap() == 2u64
+    assert !ins.full()
+
+    // Zero cap permanently pauses
+    ins.set_cap(0u64)
+    assert ins.full()
+}
+
+test "progress state transitions and backoff" {
+    let p: Progress = Progress.new(5u64, 8u64)
+    assert p.state == ProgressState.Probe
+    assert !p.is_paused()
+    p.pause()
+    assert p.is_paused()
+
+    // Stale rejection (rejected != next_idx - 1) ignored in Probe
+    assert !p.maybe_decr_to(2u64, 2u64, INVALID_INDEX)
+    assert p.next_idx == 5u64
+
+    // Matching rejection backs off to min(rejected, hint + 1) and resumes
+    assert p.maybe_decr_to(4u64, 1u64, INVALID_INDEX)
+    assert p.next_idx == 2u64
+    assert !p.is_paused()
+
+    // Update transitions Probe -> Replicate and pipelines
+    assert p.maybe_update(3u64)
+    assert p.matched == 3u64
+    assert p.next_idx == 4u64
+    p.become_replicate()
+    assert p.state == ProgressState.Replicate
+    p.update_state(4u64)
+    p.update_state(5u64)
+    assert p.next_idx == 6u64
+    assert p.ins.count() == 2u64
+
+    // Stale rejection in Replicate (rejected <= matched) ignored
+    assert !p.maybe_decr_to(3u64, 3u64, INVALID_INDEX)
+    // Valid rejection in Replicate drops next_idx to matched + 1
+    assert p.maybe_decr_to(5u64, 4u64, INVALID_INDEX)
+    assert p.next_idx == 4u64
+
+    // Snapshot transition
+    p.become_snapshot(20u64)
+    assert p.is_paused()
+    assert !p.is_snapshot_caught_up()
+    p.become_probe()
+    assert p.state == ProgressState.Probe
+    assert p.next_idx == 21u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_committed_index(jc: JointConfig, prs: [PeerProgress]) -> u64 {
+    jc.committed_index(prs)
+}
+
+test "majority and joint quorum committed_index zero-alloc and vote_result" {
+    let pt: ProgressTracker = ProgressTracker.new(16u64)
+    confchange_restore(mut pt, 1u64, ConfState.from_voters([1u64, 2u64, 3u64, 4u64, 5u64]))?
+    pt.peers[0u64].progress.matched = 10u64
+    pt.peers[1u64].progress.matched = 30u64
+    pt.peers[2u64].progress.matched = 20u64
+    pt.peers[3u64].progress.matched = 50u64
+    pt.peers[4u64].progress.matched = 40u64
+
+    // Zero heap allocations verified by `@budget(max_heap_allocs: 0)`!
+    let mci: u64 = zero_alloc_committed_index(pt.conf.voters, pt.peers.view_of())
+    assert mci == 30u64
+
+    // Test >16 voters quickselect fallback path (19 voters -> majority = 10 -> 10th largest)
+    let big_voters: Vec<u64> = Vec.new<u64>()
+    for i in 1u64..20u64 {
+        big_voters.push(i)
+    }
+    let big_pt: ProgressTracker = ProgressTracker.new(8u64)
+    confchange_restore(mut big_pt, 1u64, ConfState.from_voters(move big_voters))?
+    for i in 0u64..19u64 {
+        big_pt.peers[i].progress.matched = (i + 1u64) * 10u64
+    }
+    // 19 voters: sorted desc [190..10], 10th largest = 100
+    assert big_pt.maximal_committed_index() == 100u64
+
+    // Joint quorum: incoming={1,2,3}, outgoing={3,4,5}
+    // matched: 1=10, 2=30, 3=20, 4=50, 5=40
+    // incoming majority(3)=2 -> 20; outgoing majority(3)=2 -> 40; joint = min(20, 40) = 20
+    let jc: JointConfig = JointConfig {
+        incoming: MajorityConfig.from_slice([1u64, 2u64, 3u64]),
+        outgoing: MajorityConfig.from_slice([3u64, 4u64, 5u64]),
+    }
+    assert zero_alloc_committed_index(jc, pt.peers.view_of()) == 20u64
+
+    // Joint votes: must win BOTH halves
+    let votes_one_side: Vec<VoteRecord> = [
+        VoteRecord { id: 1u64, granted: true },
+        VoteRecord { id: 2u64, granted: true },
+    ]
+    assert jc.vote_result(votes_one_side.view_of()) == VoteResult.Pending
+
+    let votes_both: Vec<VoteRecord> = [
+        VoteRecord { id: 1u64, granted: true },
+        VoteRecord { id: 2u64, granted: true },
+        VoteRecord { id: 3u64, granted: true },
+        VoteRecord { id: 4u64, granted: true },
+    ]
+    assert jc.vote_result(votes_both.view_of()) == VoteResult.Won
+
+    let votes_lost: Vec<VoteRecord> = [
+        VoteRecord { id: 1u64, granted: true },
+        VoteRecord { id: 2u64, granted: true },
+        VoteRecord { id: 4u64, granted: false },
+        VoteRecord { id: 5u64, granted: false },
+    ]
+    assert jc.vote_result(votes_lost.view_of()) == VoteResult.Lost
+}
+
+test "confchange changer joint transitions learners_next and restore" {
+    let pt: ProgressTracker = ProgressTracker.new(16u64)
+    confchange_restore(mut pt, 1u64, ConfState.from_voters([1u64, 2u64, 3u64]))?
+    assert !pt.conf.is_joint()
+
+    // Simple refuses changing >1 voter at once
+    let two_voters: Vec<ConfChangeSingle> = [
+        ConfChangeSingle.new(ConfChangeType.AddNode, 4u64),
+        ConfChangeSingle.new(ConfChangeType.AddNode, 5u64),
+    ]
+    assert (try changer_simple(pt, two_voters.view_of())).is_err()
+
+    // Enter joint: add 4 & 5, remove 2, demote 3 to learner (staged in learners_next!)
+    let joint_ops: Vec<ConfChangeSingle> = [
+        ConfChangeSingle.new(ConfChangeType.AddNode, 4u64),
+        ConfChangeSingle.new(ConfChangeType.AddNode, 5u64),
+        ConfChangeSingle.new(ConfChangeType.RemoveNode, 2u64),
+        ConfChangeSingle.new(ConfChangeType.AddLearnerNode, 3u64),
+    ]
+    let jres: (Configuration, Vec<MapChangeEntry>) = changer_enter_joint(pt, true, joint_ops.view_of())?
+    pt.apply_conf(move jres.0, jres.1.view_of(), 5u64)
+    assert pt.conf.is_joint()
+    assert pt.conf.auto_leave
+    assert pt.conf.voters.incoming.contains(1u64)
+    assert pt.conf.voters.incoming.contains(4u64)
+    assert pt.conf.voters.incoming.contains(5u64)
+    assert !pt.conf.voters.incoming.contains(2u64)
+    assert !pt.conf.voters.incoming.contains(3u64)
+    assert pt.conf.voters.outgoing.contains(1u64)
+    assert pt.conf.voters.outgoing.contains(2u64)
+    assert pt.conf.voters.outgoing.contains(3u64)
+    // Node 3 is staged in learners_next (cannot be in learners while in outgoing voters)
+    assert !sorted_u64_contains(pt.conf.learners.view_of(), 3u64)
+    assert sorted_u64_contains(pt.conf.learners_next.view_of(), 3u64)
+
+    // Restore from ConfState roundtrip reproduces exact joint state
+    let cs_joint: ConfState = pt.conf.to_conf_state()
+    let pt2: ProgressTracker = ProgressTracker.new(16u64)
+    confchange_restore(mut pt2, 5u64, cs_joint)?
+    assert conf_state_eq(pt2.conf.to_conf_state(), cs_joint)
+
+    // Leave joint promotes learners_next -> learners and drops removed voter 2
+    let lres: (Configuration, Vec<MapChangeEntry>) = changer_leave_joint(pt)?
+    pt.apply_conf(move lres.0, lres.1.view_of(), 6u64)
+    assert !pt.conf.is_joint()
+    assert !pt.conf.auto_leave
+    assert !pt.contains(2u64)
+    assert pt.contains(3u64)
+    assert sorted_u64_contains(pt.conf.learners.view_of(), 3u64)
+    assert pt.conf.learners_next.is_empty()
+
+    // Cannot leave non-joint config
+    assert (try changer_leave_joint(pt)).is_err()
+}
+
+test "binary codec roundtrip all types and adversarial inputs" {
+    // HardState
+    let hs: HardState = HardState { term: 42u64, vote: 3u64, commit: 999_999u64 }
+    let hs_bytes: Vec<u8> = encode_hard_state(hs)
+    assert decode_hard_state(hs_bytes.view_of())? == hs
+
+    // Entry
+    let ent: Entry = Entry.with_context(
+        EntryType.ConfChangeV2,
+        7u64,
+        12345u64,
+        std.bytes.of_str("payload-bytes"),
+        std.bytes.of_str("ctx-bytes"),
+    )
+    let ent_bytes: Vec<u8> = encode_entry(ent)
+    assert decode_entry(ent_bytes.view_of())? == ent
+
+    // ConfState + Snapshot
+    let cs: ConfState = ConfState {
+        voters: [1u64, 4u64, 5u64],
+        learners: [6u64],
+        voters_outgoing: [1u64, 2u64, 3u64],
+        learners_next: [3u64],
+        auto_leave: true,
+    }
+    let cs_bytes: Vec<u8> = encode_conf_state(cs)
+    assert decode_conf_state(cs_bytes.view_of())? == cs
+
+    let snap: Snapshot = Snapshot.new(500u64, 9u64, cs.clone(), std.bytes.of_str("state-machine-blob"))
+    let snap_bytes: Vec<u8> = encode_snapshot(snap)
+    assert decode_snapshot(snap_bytes.view_of())? == snap
+
+    // ConfChange V1 & V2 (including empty bytes -> empty V2)
+    let cc1: ConfChange = ConfChange {
+        id: 11u64,
+        change_type: ConfChangeType.AddLearnerNode,
+        node_id: 7u64,
+        context: std.bytes.of_str("join"),
+    }
+    assert decode_conf_change(encode_conf_change(cc1).view_of())? == cc1
+
+    let cc2: ConfChangeV2 = ConfChangeV2.new(
+        ConfChangeTransition.Explicit,
+        [ConfChangeSingle.new(ConfChangeType.RemoveNode, 2u64), ConfChangeSingle.new(ConfChangeType.AddNode, 8u64)],
+        std.bytes.of_str("swap"),
+    )
+    assert decode_conf_change_v2(encode_conf_change_v2(cc2).view_of())? == cc2
+    assert decode_conf_change_v2([])? == ConfChangeV2.empty()
+
+    // Full Message including extreme negative priority (i64.MIN) & Snapshot & Entries
+    let msg: Message = Message {
+        msg_type: MessageType.Snapshot,
+        to: 2u64,
+        from: 1u64,
+        term: 15u64,
+        log_term: 14u64,
+        index: 500u64,
+        entries: [ent.clone()],
+        commit: 499u64,
+        commit_term: 14u64,
+        snapshot: snap.clone(),
+        request_snapshot: 480u64,
+        reject: true,
+        reject_hint: 450u64,
+        context: std.bytes.of_str("read-ctx-42"),
+        priority: std.i64.MIN,
+    }
+    let msg_bytes: Vec<u8> = encode_message(msg)
+    assert decode_message(msg_bytes.view_of())? == msg
+
+    // Positive i64.MAX priority
+    let msg2: Message = Message.new(MessageType.RequestPreVote)
+    msg2.priority = std.i64.MAX
+    assert decode_message(encode_message(msg2).view_of())? == msg2
+
+    // Adversarial inputs: bad version, bad tag, trailing byte, truncation, overlong varint, bad bool
+    let bad_ver: Vec<u8> = [99u8, TAG_HARD_STATE, 0u8, 0u8, 0u8]
+    assert (try decode_hard_state(bad_ver.view_of())) == Result.Err(CodecError.BadVersion { got: 99u8 })
+
+    let bad_tag: Vec<u8> = [CODEC_VERSION, TAG_ENTRY, 0u8, 0u8, 0u8]
+    assert (try decode_hard_state(bad_tag.view_of())) == Result.Err(CodecError.BadTag { expected: TAG_HARD_STATE, got: TAG_ENTRY })
+
+    let trailing: Vec<u8> = hs_bytes.clone()
+    trailing.push(0u8)
+    assert (try decode_hard_state(trailing.view_of())) == Result.Err(CodecError.TrailingBytes)
+
+    // Truncated at every prefix fails cleanly with UnexpectedEof
+    for cut in 0u64..msg_bytes.len() {
+        let res: Result<Message, CodecError> = try decode_message(msg_bytes.view_of()[0u64..cut])
+        assert res.is_err()
+    }
+
+    // Non-canonical overlong varint (0x81, 0x00) rejected
+    let overlong: Vec<u8> = [CODEC_VERSION, TAG_HARD_STATE, 0x81u8, 0x00u8, 0u8, 0u8]
+    assert (try decode_hard_state(overlong.view_of())) == Result.Err(CodecError.MalformedVarint)
+}
+
+test "tape binary codec message roundtrip property" (seed: u64, mut t: std.Tape) {
+    let _s: u64 = seed
+    let types: [MessageType; 19] = [
+        MessageType.Hup, MessageType.Beat, MessageType.Propose, MessageType.Append,
+        MessageType.AppendResponse, MessageType.RequestVote, MessageType.RequestVoteResponse,
+        MessageType.Snapshot, MessageType.Heartbeat, MessageType.HeartbeatResponse,
+        MessageType.Unreachable, MessageType.SnapStatus, MessageType.CheckQuorum,
+        MessageType.TransferLeader, MessageType.TimeoutNow, MessageType.ReadIndex,
+        MessageType.ReadIndexResp, MessageType.RequestPreVote, MessageType.RequestPreVoteResponse,
+    ]
+    let m: Message = Message.new(types[t.pick(19u64)])
+    m.to = t.uint_span(0u64, 100_000u64)
+    m.from = t.uint_span(0u64, 100_000u64)
+    m.term = t.uint_span(0u64, 1_000_000u64)
+    m.log_term = t.uint_span(0u64, 1_000_000u64)
+    m.index = t.uint_span(0u64, 1_000_000u64)
+    m.commit = t.uint_span(0u64, 1_000_000u64)
+    m.commit_term = t.uint_span(0u64, 1_000_000u64)
+    m.reject = t.bool()
+    m.reject_hint = t.uint_span(0u64, 1_000_000u64)
+    m.priority = t.int_span(-10_000i64, 10_000i64)
+    let n_ents: u64 = t.pick(4u64)
+    for i in 0u64..n_ents {
+        let e: Entry = Entry.normal(t.uint_span(0u64, 50u64), i + 1u64, [t.pick(256u64).to_u8()])
+        m.entries.push(move e)
+    }
+    let ctx_len: u64 = t.pick(8u64)
+    for _ in 0u64..ctx_len {
+        m.context.push(t.pick(256u64).to_u8())
+    }
+    let encoded: Vec<u8> = encode_message(m)
+    let decoded: Message = decode_message(encoded.view_of())?
+    assert decoded == m
+}

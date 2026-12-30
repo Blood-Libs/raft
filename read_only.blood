@@ -1,0 +1,185 @@
+/// Linearizable `ReadIndex` tracking (`ReadOnly`) and bounded queue of postponed
+/// forwarded `MsgReadIndex` requests (`PendingReadIndexMessages`).
+namespace raft
+
+/// In-flight linearizable read request awaiting quorum heartbeat confirmation.
+@derive(std.Eq, std.Show)
+pub struct ReadIndexStatus {
+    pub req: Message,
+    pub index: u64,
+    /// Sorted distinct peer IDs that have acknowledged this read context.
+    pub acks: Vec<u64>,
+}
+
+/// Bounded FIFO queue holding `MsgReadIndex` messages forwarded by remote peers while a
+/// newly elected leader has not yet committed an entry in its current term.
+@derive(std.Eq, std.Show)
+pub struct PendingReadIndexMessages {
+    priv msgs: Vec<Message>,
+    priv size: u64,
+    priv max_size: u64,
+}
+
+/// Creates a bounded pending read-index queue capped at `max_size` approximate bytes.
+pub fn PendingReadIndexMessages.new(max_size: u64) -> PendingReadIndexMessages {
+    PendingReadIndexMessages {
+        msgs: Vec.new<Message>(),
+        size: 0u64,
+        max_size,
+    }
+}
+
+priv fn approx_read_msg_size(m: Message) -> u64 {
+    let entries_sz: u64 = 0u64
+    for i in 0u64..m.entries.len() {
+        entries_sz = entries_sz.saturating_add(m.entries[i].approx_size())
+    }
+    128u64.saturating_add(entries_sz).saturating_add(m.context.len())
+}
+
+/// Enqueues `m` if it fits within `max_size` and `(m.from, m.entries[0].data)` is not already queued.
+pub fn PendingReadIndexMessages.push(mut q: PendingReadIndexMessages, move m: Message) -> bool {
+    if m.entries.is_empty() {
+        return false
+    }
+    let sz: u64 = approx_read_msg_size(m)
+    if q.size.saturating_add(sz) > q.max_size {
+        return false
+    }
+    let ctx: [u8] = m.entries[0u64].data.view_of()
+    for i in 0u64..q.msgs.len() {
+        if q.msgs[i].from == m.from && bytes_eq(q.msgs[i].entries[0u64].data.view_of(), ctx) {
+            return false
+        }
+    }
+    q.size = q.size.saturating_add(sz)
+    q.msgs.push(move m)
+    true
+}
+
+/// Drains and returns all queued messages in arrival order, preserving `max_size`.
+pub fn PendingReadIndexMessages.take(mut q: PendingReadIndexMessages) -> Vec<Message> {
+    q.size = 0u64
+    std.mem.take(mut q.msgs)
+}
+
+/// Discards all queued messages, preserving `max_size`.
+pub fn PendingReadIndexMessages.clear(mut q: PendingReadIndexMessages) {
+    q.msgs.clear()
+    q.size = 0u64
+}
+
+@inline
+pub fn PendingReadIndexMessages.len(q: PendingReadIndexMessages) -> u64 {
+    q.msgs.len()
+}
+
+@inline
+pub fn PendingReadIndexMessages.is_empty(q: PendingReadIndexMessages) -> bool {
+    q.msgs.is_empty()
+}
+
+/// Tracks pending `ReadIndex` requests awaiting quorum confirmation via heartbeat context echoes.
+@derive(std.Eq, std.Show)
+pub struct ReadOnly {
+    pub option: ReadOnlyOption,
+    /// FIFO queue of pending requests; each entry's key is `req.entries[0].data`.
+    priv pending: Vec<ReadIndexStatus>,
+}
+
+/// Creates a new `ReadOnly` tracker using `option`.
+pub fn ReadOnly.new(option: ReadOnlyOption) -> ReadOnly {
+    ReadOnly {
+        option,
+        pending: Vec.new<ReadIndexStatus>(),
+    }
+}
+
+/// Adds a read request anchored at leader commit `index`, seeding `acks` with `self_id`.
+/// Duplicate pending contexts are ignored.
+pub fn ReadOnly.add_request(mut ro: ReadOnly, index: u64, move req: Message, self_id: u64) {
+    if req.entries.is_empty() {
+        return
+    }
+    let ctx: [u8] = req.entries[0u64].data.view_of()
+    for i in 0u64..ro.pending.len() {
+        if bytes_eq(ro.pending[i].req.entries[0u64].data.view_of(), ctx) {
+            return
+        }
+    }
+    let acks: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    acks.push(self_id)
+    ro.pending.push(ReadIndexStatus {
+        req: move req,
+        index,
+        acks: move acks,
+    })
+}
+
+/// Records an acknowledgement from peer `id` for `ctx`, returning a view of the sorted
+/// acknowledging peer IDs if `ctx` is currently pending.
+pub fn ReadOnly.recv_ack(mut ro: ReadOnly, id: u64, ctx: [u8]) -> Option<[u64]> {
+    for i in 0u64..ro.pending.len() {
+        if bytes_eq(ro.pending[i].req.entries[0u64].data.view_of(), ctx) {
+            let _ins: bool = sorted_u64_insert(mut ro.pending[i].acks, id)
+            return Option.Some(ro.pending[i].acks.view_of())
+        }
+    }
+    Option.None
+}
+
+/// Dequeues and returns all pending read requests up to and including `ctx` in FIFO order.
+pub fn ReadOnly.advance(mut ro: ReadOnly, ctx: [u8]) -> Vec<ReadIndexStatus> {
+    let found_idx: Option<u64> = Option.None
+    for i in 0u64..ro.pending.len() {
+        if bytes_eq(ro.pending[i].req.entries[0u64].data.view_of(), ctx) {
+            found_idx = Option.Some(i)
+            break
+        }
+    }
+    let count: u64 = match found_idx {
+        .Some(idx) => idx + 1u64,
+        .None => return Vec.new<ReadIndexStatus>(),
+    }
+    let out: Vec<ReadIndexStatus> = Vec.with_capacity<ReadIndexStatus>(count)
+    let remaining: Vec<ReadIndexStatus> = Vec.with_capacity<ReadIndexStatus>(ro.pending.len() - count)
+    let old: Vec<ReadIndexStatus> = std.mem.take(mut ro.pending)
+    let i: u64 = 0u64
+    for st in move old {
+        if i < count {
+            out.push(move st)
+        } else {
+            remaining.push(move st)
+        }
+        i += 1u64
+    }
+    ro.pending = move remaining
+    out
+}
+
+/// Returns the context of the most recently queued pending read request, if any.
+pub fn ReadOnly.last_pending_request_ctx(ro: ReadOnly) -> Option<Vec<u8>> {
+    if ro.pending.is_empty() {
+        Option.None
+    } else {
+        Option.Some(ro.pending[ro.pending.len() - 1u64].req.entries[0u64].data.clone())
+    }
+}
+
+/// Returns the context of the latest pending read request with a non-empty context
+/// (a quorum acking it confirms it and all earlier queued requests).
+pub fn ReadOnly.last_confirmable_request_ctx(ro: ReadOnly) -> Option<Vec<u8>> {
+    let i: u64 = ro.pending.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !ro.pending[i].req.entries[0u64].data.is_empty() {
+            return Option.Some(ro.pending[i].req.entries[0u64].data.clone())
+        }
+    }
+    Option.None
+}
+
+@inline
+pub fn ReadOnly.pending_read_count(ro: ReadOnly) -> u64 {
+    ro.pending.len()
+}

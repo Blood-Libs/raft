@@ -1,0 +1,870 @@
+/// Deterministic in-memory Raft cluster simulator with fault injection (network partitions,
+/// message drop/delay/duplication/reordering, crash/restart) and continuous verification of
+/// all 5 fundamental Raft safety invariants.
+namespace raft
+
+/// Violation of one of the 5 fundamental Raft safety invariants.
+@derive(Copy, std.Eq, std.Show)
+pub enum InvariantViolation {
+    /// Two distinct nodes claimed leadership in the same term.
+    ElectionSafety { term: u64, leader_a: u64, leader_b: u64 },
+    /// Two nodes disagree on entry content at the same `(index, term)` or disagree on a prefix.
+    LogMatching { node_a: u64, node_b: u64, index: u64, term: u64 },
+    /// A leader of `term` is missing a previously committed `(missing_index, expected_term)`.
+    LeaderCompleteness { term: u64, leader_id: u64, missing_index: u64, expected_term: u64 },
+    /// Two nodes applied different commands at the same log `index`.
+    StateMachineSafety { node_a: u64, node_b: u64, index: u64 },
+    /// A node's `committed` index regressed.
+    MonotonicCommit { node_id: u64, prev: u64, now: u64 },
+    /// A node's `applied` index regressed.
+    MonotonicApply { node_id: u64, prev: u64, now: u64 },
+}
+
+/// Record of a single entry applied to a simulated node's state machine.
+@derive(std.Eq, std.Show)
+pub struct AppliedRecord {
+    pub index: u64,
+    pub term: u64,
+    pub entry_type: EntryType,
+    pub data: Vec<u8>,
+}
+
+/// Message scheduled in the simulated network queue for delivery at `deliver_tick`.
+@derive(std.Eq, std.Show)
+pub struct ScheduledMsg {
+    pub deliver_tick: u64,
+    pub msg: Message,
+}
+
+/// A simulated cluster peer wrapping a `RawNode<MemStorage>` and its applied state machine log.
+pub struct SimNode {
+    pub id: u64,
+    pub config: Config,
+    pub node: RawNode<MemStorage>,
+    pub crashed: bool,
+    pub applied_log: Vec<AppliedRecord>,
+    pub last_snapshot_index: u64,
+    pub last_snapshot_data: Vec<u8>,
+    pub max_seen_commit: u64,
+    pub max_seen_applied: u64,
+    pub read_states: Vec<ReadState>,
+}
+
+/// Deterministic in-memory multi-node Raft cluster simulator.
+pub struct SimCluster {
+    pub nodes: Vec<SimNode>,
+    pub tick: u64,
+    pub in_flight: Vec<ScheduledMsg>,
+    /// Blocked directional links `(from, to)`.
+    pub blocked_links: Vec<(u64, u64)>,
+    /// Historical `(term, leader_id)` pairs observed across the entire run.
+    pub term_leaders: Vec<(u64, u64)>,
+    /// Historical `(index, term)` pairs committed by any live node across the run.
+    pub committed_history: Vec<(u64, u64)>,
+    pub total_msgs_sent: u64,
+    pub total_msgs_delivered: u64,
+    pub total_msgs_dropped: u64,
+    pub total_msgs_duplicated: u64,
+    pub total_msgs_delayed: u64,
+}
+
+/// Configuration options for creating a deterministic `SimCluster`.
+@derive(Copy, std.Eq, std.Show)
+pub struct SimOptions {
+    pub pre_vote: bool,
+    pub check_quorum: bool,
+    pub base_seed: u64,
+}
+
+/// Default simulation options (`pre_vote = false`, `check_quorum = false`, `base_seed = 42`).
+pub fn SimOptions.default() -> SimOptions {
+    SimOptions {
+        pre_vote: false,
+        check_quorum: false,
+        base_seed: 42u64,
+    }
+}
+
+/// Hardened simulation options (`pre_vote = true`, `check_quorum = true`).
+pub fn SimOptions.hardened(base_seed: u64) -> SimOptions {
+    SimOptions {
+        pre_vote: true,
+        check_quorum: true,
+        base_seed,
+    }
+}
+
+/// Creates a deterministic cluster of voters `node_ids` using `opts`.
+pub fn SimCluster.new(node_ids: [u64], opts: SimOptions) -> SimCluster fails { RaftError } {
+    let voters: Vec<u64> = Vec.with_capacity<u64>(node_ids.len)
+    for i in 0u64..node_ids.len {
+        voters.push(node_ids[i])
+    }
+    let cs: ConfState = ConfState.from_voters(move voters)
+    let configs: Vec<Config> = Vec.with_capacity<Config>(node_ids.len)
+    for i in 0u64..node_ids.len {
+        let cfg: Config = Config.new(node_ids[i])
+        cfg.election_tick = 10u64
+        cfg.heartbeat_tick = 1u64
+        cfg.max_size_per_msg = 1024u64
+        cfg.max_inflight_msgs = 256u64
+        cfg.pre_vote = opts.pre_vote
+        cfg.check_quorum = opts.check_quorum
+        cfg.rng_seed = default_rng_seed(opts.base_seed ^ (node_ids[i] * 0x9E37u64))
+        configs.push(move cfg)
+    }
+    SimCluster.new_with_configs(move configs, cs)?
+}
+
+/// Creates a cluster from explicit per-node `configs` and initial `ConfState`.
+pub fn SimCluster.new_with_configs(
+    move configs: Vec<Config>,
+    cs: ConfState,
+) -> SimCluster fails { RaftError } {
+    let nodes: Vec<SimNode> = Vec.with_capacity<SimNode>(configs.len())
+    for cfg in move configs {
+        let id: u64 = cfg.id
+        let store: MemStorage = MemStorage.new_with_conf_state(cs.clone())
+        let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+        nodes.push(SimNode {
+            id,
+            config: move cfg,
+            node: move rn,
+            crashed: false,
+            applied_log: Vec.new<AppliedRecord>(),
+            last_snapshot_index: 0u64,
+            last_snapshot_data: Vec.new<u8>(),
+            max_seen_commit: 0u64,
+            max_seen_applied: 0u64,
+            read_states: Vec.new<ReadState>(),
+        })
+    }
+    SimCluster {
+        nodes: move nodes,
+        tick: 0u64,
+        in_flight: Vec.new<ScheduledMsg>(),
+        blocked_links: Vec.new<(u64, u64)>(),
+        term_leaders: Vec.new<(u64, u64)>(),
+        committed_history: Vec.new<(u64, u64)>(),
+        total_msgs_sent: 0u64,
+        total_msgs_delivered: 0u64,
+        total_msgs_dropped: 0u64,
+        total_msgs_duplicated: 0u64,
+        total_msgs_delayed: 0u64,
+    }
+}
+
+/// Dynamically adds a new node (voter or learner) to the simulator.
+pub fn SimCluster.add_node(mut c: SimCluster, move cfg: Config, cs: ConfState) fails { RaftError } {
+    let id: u64 = cfg.id
+    let store: MemStorage = MemStorage.new_with_conf_state(cs.clone())
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move store)?
+    c.nodes.push(SimNode {
+        id,
+        config: move cfg,
+        node: move rn,
+        crashed: false,
+        applied_log: Vec.new<AppliedRecord>(),
+        last_snapshot_index: 0u64,
+        last_snapshot_data: Vec.new<u8>(),
+        max_seen_commit: 0u64,
+        max_seen_applied: 0u64,
+        read_states: Vec.new<ReadState>(),
+    })
+}
+
+/// Finds the slot index of node `id` inside `c.nodes`.
+pub fn SimCluster.node_index(c: SimCluster, id: u64) -> Option<u64> {
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].id == id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Returns the ID of the live leader with the highest term, if any.
+pub fn SimCluster.leader_id(c: SimCluster) -> Option<u64> {
+    let best_id: Option<u64> = Option.None
+    let best_term: u64 = 0u64
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].crashed && c.nodes[i].node.raft.state == StateRole.Leader {
+            let t: u64 = c.nodes[i].node.raft.term
+            if best_id.is_none() || t >= best_term {
+                best_id = Option.Some(c.nodes[i].id)
+                best_term = t
+            }
+        }
+    }
+    best_id
+}
+
+/// Returns the count of live nodes currently in `StateRole.Leader`.
+pub fn SimCluster.leader_count(c: SimCluster) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].crashed && c.nodes[i].node.raft.state == StateRole.Leader {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+// ---------------------------------------------------------------------------
+// Network Fault Control (Partitions, Isolation, Crash/Restart)
+// ---------------------------------------------------------------------------
+
+/// Blocks all messages from `from` to `to`.
+pub fn SimCluster.block_link(mut c: SimCluster, from: u64, to: u64) {
+    for i in 0u64..c.blocked_links.len() {
+        if c.blocked_links[i].0 == from && c.blocked_links[i].1 == to {
+            return
+        }
+    }
+    c.blocked_links.push((from, to))
+}
+
+/// Returns `true` if directional link `(from, to)` is currently partitioned.
+pub fn SimCluster.is_blocked(c: SimCluster, from: u64, to: u64) -> bool {
+    for i in 0u64..c.blocked_links.len() {
+        if c.blocked_links[i].0 == from && c.blocked_links[i].1 == to {
+            return true
+        }
+    }
+    false
+}
+
+/// Isolates `id` from every other peer in the cluster in both directions.
+pub fn SimCluster.isolate(mut c: SimCluster, id: u64) {
+    for i in 0u64..c.nodes.len() {
+        let other: u64 = c.nodes[i].id
+        if other != id {
+            c.block_link(id, other)
+            c.block_link(other, id)
+        }
+    }
+}
+
+/// Partitions the cluster into two disjoint groups `group_a` and `group_b`.
+pub fn SimCluster.partition_two(mut c: SimCluster, group_a: [u64], group_b: [u64]) {
+    for i in 0u64..group_a.len {
+        for j in 0u64..group_b.len {
+            c.block_link(group_a[i], group_b[j])
+            c.block_link(group_b[j], group_a[i])
+        }
+    }
+}
+
+/// Restores full bidirectional connectivity across all peers.
+pub fn SimCluster.heal(mut c: SimCluster) {
+    c.blocked_links.clear()
+}
+
+/// Simulates a sudden crash of node `id` (drops volatile state; retains persisted `MemStorage`).
+pub fn SimCluster.crash_node(mut c: SimCluster, id: u64) {
+    match c.node_index(id) {
+        .Some(idx) => c.nodes[idx].crashed = true,
+        .None => {}
+    }
+}
+
+/// Restarts a crashed node `id` strictly from its persisted `MemStorage`.
+pub fn SimCluster.restart_node(mut c: SimCluster, id: u64) fails { RaftError } {
+    let idx: u64 = match c.node_index(id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if !c.nodes[idx].crashed {
+        return
+    }
+    let persisted_store: MemStorage = c.nodes[idx].node.raft.raft_log.store.clone()
+    let cfg: Config = c.nodes[idx].config.clone()
+    cfg.applied = 0u64
+    let rn: RawNode<MemStorage> = RawNode.new(cfg, move persisted_store)?
+    c.nodes[idx].node = move rn
+    c.nodes[idx].crashed = false
+    let first: u64 = Storage.first_index(c.nodes[idx].node.raft.raft_log.store)?
+    let base_applied: u64 = if first > 0u64 { first - 1u64 } else { 0u64 }
+    c.nodes[idx].max_seen_applied = base_applied
+}
+
+// ---------------------------------------------------------------------------
+// Cluster Actions (Propose, ConfChange, ReadIndex, TransferLeader, Compact)
+// ---------------------------------------------------------------------------
+
+/// Proposes `data` on `node_id`.
+pub fn SimCluster.propose(mut c: SimCluster, node_id: u64, move data: Vec<u8>) fails { RaftError } {
+    let idx: u64 = match c.node_index(node_id) {
+        .Some(i) => i,
+        .None => fail RaftError.StepPeerNotFound,
+    }
+    if c.nodes[idx].crashed {
+        fail RaftError.ProposalDropped
+    }
+    c.nodes[idx].node.propose(Vec.new<u8>(), move data)?
+}
+
+/// Proposes a V1 `ConfChange` on `node_id`.
+pub fn SimCluster.propose_conf_change(mut c: SimCluster, node_id: u64, cc: ConfChange) fails { RaftError } {
+    let idx: u64 = match c.node_index(node_id) {
+        .Some(i) => i,
+        .None => fail RaftError.StepPeerNotFound,
+    }
+    if c.nodes[idx].crashed {
+        fail RaftError.ProposalDropped
+    }
+    c.nodes[idx].node.propose_conf_change(Vec.new<u8>(), cc)?
+}
+
+/// Proposes a V2 `ConfChangeV2` on `node_id`.
+pub fn SimCluster.propose_conf_change_v2(mut c: SimCluster, node_id: u64, cc: ConfChangeV2) fails { RaftError } {
+    let idx: u64 = match c.node_index(node_id) {
+        .Some(i) => i,
+        .None => fail RaftError.StepPeerNotFound,
+    }
+    if c.nodes[idx].crashed {
+        fail RaftError.ProposalDropped
+    }
+    c.nodes[idx].node.propose_conf_change_v2(Vec.new<u8>(), cc)?
+}
+
+/// Submits a linearizable `ReadIndex` query on `node_id`.
+pub fn SimCluster.read_index(mut c: SimCluster, node_id: u64, move ctx: Vec<u8>) {
+    match c.node_index(node_id) {
+        .Some(idx) => {
+            if !c.nodes[idx].crashed {
+                c.nodes[idx].node.read_index(move ctx)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Initiates leadership transfer on `leader_id` targeting `target_id`.
+pub fn SimCluster.transfer_leader(mut c: SimCluster, leader_id: u64, target_id: u64) {
+    match c.node_index(leader_id) {
+        .Some(idx) => {
+            if !c.nodes[idx].crashed {
+                c.nodes[idx].node.transfer_leader(target_id)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Snapshots state machine at `compact_index` on `node_id` and compacts its `MemStorage` up to `compact_index`.
+pub fn SimCluster.compact_node(mut c: SimCluster, node_id: u64, compact_index: u64, move snap_data: Vec<u8>) fails { RaftError } {
+    let idx: u64 = match c.node_index(node_id) {
+        .Some(i) => i,
+        .None => fail RaftError.StepPeerNotFound,
+    }
+    let cs: ConfState = c.nodes[idx].node.raft.prs.conf.to_conf_state()
+    let _snap: Snapshot = c.nodes[idx].node.raft.raft_log.store.create_snapshot(
+        compact_index,
+        Option.Some(move cs),
+        move snap_data,
+    )?
+    c.nodes[idx].node.raft.raft_log.store.compact(compact_index)?
+}
+
+// ---------------------------------------------------------------------------
+// Ready Processing & Deterministic Stepping
+// ---------------------------------------------------------------------------
+
+priv fn apply_committed_entries(mut sn: SimNode, entries: [Entry]) {
+    for i in 0u64..entries.len {
+        let e: Entry = entries[i].clone()
+        if e.entry_type == EntryType.ConfChange {
+            let dec: Result<ConfChange, CodecError> = try decode_conf_change(e.data.view_of())
+            match dec {
+                .Ok(cc) => {
+                    let cs_res: Result<ConfState, RaftError> = try sn.node.apply_conf_change(cc)
+                    match cs_res {
+                        .Ok(cs) => sn.node.raft.raft_log.store.set_conf_state(move cs),
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        } else if e.entry_type == EntryType.ConfChangeV2 {
+            let dec: Result<ConfChangeV2, CodecError> = try decode_conf_change_v2(e.data.view_of())
+            match dec {
+                .Ok(cc2) => {
+                    let cs_res: Result<ConfState, RaftError> = try sn.node.apply_conf_change_v2(cc2)
+                    match cs_res {
+                        .Ok(cs) => sn.node.raft.raft_log.store.set_conf_state(move cs),
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        // Record in applied_log (idempotent if replaying after crash/restart).
+        let exists: bool = for j in 0u64..sn.applied_log.len() {
+            if sn.applied_log[j].index == e.index {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            sn.applied_log.push(AppliedRecord {
+                index: e.index,
+                term: e.term,
+                entry_type: e.entry_type,
+                data: move e.data,
+            })
+        }
+    }
+}
+
+priv fn SimCluster.enqueue_msgs_instant(mut c: SimCluster, move msgs: Vec<Message>) {
+    for m in move msgs {
+        c.total_msgs_sent += 1u64
+        c.in_flight.push(ScheduledMsg { deliver_tick: c.tick, msg: move m })
+    }
+}
+
+priv fn SimCluster.enqueue_msgs_with_faults(
+    mut c: SimCluster,
+    move msgs: Vec<Message>,
+    mut t: std.Tape,
+    drop_pct: u64,
+    dup_pct: u64,
+    max_delay: u64,
+) {
+    for m in move msgs {
+        c.total_msgs_sent += 1u64
+        if drop_pct > 0u64 && t.pick(100u64) < drop_pct {
+            c.total_msgs_dropped += 1u64
+            // If a Snapshot message is dropped, notify the sender via report_snapshot(Failure).
+            if m.msg_type == MessageType.Snapshot {
+                match c.node_index(m.from) {
+                    .Some(fi) => {
+                        if !c.nodes[fi].crashed {
+                            c.nodes[fi].node.report_snapshot(m.to, SnapshotStatus.Failure)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            continue
+        }
+        let delay: u64 = if max_delay > 0u64 { t.pick(max_delay + 1u64) } else { 0u64 }
+        if delay > 0u64 {
+            c.total_msgs_delayed += 1u64
+        }
+        let do_dup: bool = dup_pct > 0u64 && t.pick(100u64) < dup_pct
+        if do_dup {
+            c.total_msgs_duplicated += 1u64
+            let extra: u64 = if max_delay > 0u64 { t.pick(max_delay + 1u64) } else { 0u64 }
+            c.in_flight.push(ScheduledMsg { deliver_tick: c.tick + extra, msg: m.clone() })
+        }
+        c.in_flight.push(ScheduledMsg { deliver_tick: c.tick + delay, msg: move m })
+    }
+}
+
+/// Processes a single node's `Ready` and `LightReady` if `has_ready()`, returning all outbound messages.
+priv fn SimCluster.drain_node_ready(mut c: SimCluster, idx: u64) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new<Message>()
+    if c.nodes[idx].crashed || !c.nodes[idx].node.has_ready() {
+        return out
+    }
+    let rd: Ready = c.nodes[idx].node.ready()
+    // 1. Collect immediate messages (leader concurrent replication).
+    let imm_msgs: Vec<Message> = rd.take_messages()
+    for m in move imm_msgs {
+        out.push(move m)
+    }
+    // 2. Collect read states.
+    let rstates: Vec<ReadState> = rd.take_read_states()
+    for rs in move rstates {
+        c.nodes[idx].read_states.push(move rs)
+    }
+    // 3. Persist snapshot, entries, and HardState to MemStorage.
+    if !rd.snapshot.is_empty() {
+        c.nodes[idx].last_snapshot_index = rd.snapshot.metadata.index
+        c.nodes[idx].last_snapshot_data = rd.snapshot.data.clone()
+        let _ok: Result<(), RaftError> = try c.nodes[idx].node.raft.raft_log.store.apply_snapshot(rd.snapshot.clone())
+    }
+    if !rd.entries.is_empty() {
+        let _ok: Result<(), RaftError> = try c.nodes[idx].node.raft.raft_log.store.append(rd.entries.view_of())
+    }
+    match rd.hs {
+        .Some(hs) => c.nodes[idx].node.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+    // 4. Collect persisted messages (must be sent after persisting above).
+    let p_msgs: Vec<Message> = rd.take_persisted_messages()
+    for m in move p_msgs {
+        out.push(move m)
+    }
+    // 5. Apply committed entries from Ready.
+    let committed_1: Vec<Entry> = rd.take_committed_entries()
+    apply_committed_entries(mut c.nodes[idx], committed_1.view_of())
+    // 6. Advance Ready -> LightReady.
+    let lr: LightReady = c.nodes[idx].node.advance(move rd)
+    match lr.commit_index {
+        .Some(ci) => {
+            let hs_now: HardState = c.nodes[idx].node.raft.raft_log.store.hard_state()
+            hs_now.commit = ci
+            c.nodes[idx].node.raft.raft_log.store.set_hard_state(hs_now)
+        }
+        .None => {}
+    }
+    let lr_msgs: Vec<Message> = lr.take_messages()
+    for m in move lr_msgs {
+        out.push(move m)
+    }
+    let committed_2: Vec<Entry> = lr.take_committed_entries()
+    if !committed_2.is_empty() {
+        apply_committed_entries(mut c.nodes[idx], committed_2.view_of())
+        c.nodes[idx].node.advance_apply()
+    }
+    out
+}
+
+/// Processes `Ready` on every live node and enqueues outbound messages with zero delay.
+pub fn SimCluster.process_all_ready(mut c: SimCluster) -> u64 {
+    let produced: u64 = 0u64
+    let n: u64 = c.nodes.len()
+    for i in 0u64..n {
+        if !c.nodes[i].crashed && c.nodes[i].node.has_ready() {
+            let msgs: Vec<Message> = c.drain_node_ready(i)
+            produced += msgs.len() + 1u64
+            c.enqueue_msgs_instant(move msgs)
+        }
+    }
+    produced
+}
+
+/// Delivers all scheduled messages whose `deliver_tick <= c.tick`.
+pub fn SimCluster.deliver_due(mut c: SimCluster) -> u64 {
+    let delivered: u64 = 0u64
+    let pending: Vec<ScheduledMsg> = std.mem.take(mut c.in_flight)
+    let remaining: Vec<ScheduledMsg> = Vec.new<ScheduledMsg>()
+    for sm in move pending {
+        if sm.deliver_tick > c.tick {
+            remaining.push(move sm)
+            continue
+        }
+        let from_id: u64 = sm.msg.from
+        let to_id: u64 = sm.msg.to
+        let is_snap: bool = sm.msg.msg_type == MessageType.Snapshot
+        let blocked: bool = c.is_blocked(from_id, to_id)
+        let target_opt: Option<u64> = c.node_index(to_id)
+        let can_deliver: bool = match target_opt {
+            .Some(ti) => !blocked && !c.nodes[ti].crashed,
+            .None => false,
+        }
+        if !can_deliver {
+            c.total_msgs_dropped += 1u64
+            if is_snap {
+                match c.node_index(from_id) {
+                    .Some(fi) => {
+                        if !c.nodes[fi].crashed {
+                            c.nodes[fi].node.report_snapshot(to_id, SnapshotStatus.Failure)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            continue
+        }
+        let ti: u64 = target_opt ?? 0u64
+        let _step_res: Result<(), RaftError> = try c.nodes[ti].node.step(move sm.msg)
+        c.total_msgs_delivered += 1u64
+        delivered += 1u64
+        if is_snap {
+            match c.node_index(from_id) {
+                .Some(fi) => {
+                    if !c.nodes[fi].crashed {
+                        c.nodes[fi].node.report_snapshot(to_id, SnapshotStatus.Finish)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    c.in_flight = move remaining
+    delivered
+}
+
+/// Drains `Ready` and delivers all due messages until quiescent (up to `max_rounds`).
+pub fn SimCluster.step_until_idle(mut c: SimCluster, max_rounds: u64) {
+    for _ in 0u64..max_rounds {
+        let p: u64 = c.process_all_ready()
+        let d: u64 = c.deliver_due()
+        if p == 0u64 && d == 0u64 {
+            break
+        }
+    }
+}
+
+/// Advances all live nodes by 1 logical tick and increments `c.tick`.
+pub fn SimCluster.tick_all(mut c: SimCluster) {
+    c.tick += 1u64
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].crashed {
+            let _has: bool = c.nodes[i].node.tick()
+        }
+    }
+}
+
+/// Advances a single live node `id` by 1 logical tick.
+pub fn SimCluster.tick_node(mut c: SimCluster, id: u64) {
+    match c.node_index(id) {
+        .Some(idx) => {
+            if !c.nodes[idx].crashed {
+                let _has: bool = c.nodes[idx].node.tick()
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Runs one full tick cycle with fault injection (drop/duplicate/delay driven by `t: std.Tape`)
+/// and verifies all 5 Raft invariants afterward.
+pub fn SimCluster.step_faulty_tick(
+    mut c: SimCluster,
+    mut t: std.Tape,
+    drop_pct: u64,
+    dup_pct: u64,
+    max_delay: u64,
+) fails { InvariantViolation } {
+    c.tick_all()
+    let n: u64 = c.nodes.len()
+    for i in 0u64..n {
+        if !c.nodes[i].crashed && c.nodes[i].node.has_ready() {
+            let msgs: Vec<Message> = c.drain_node_ready(i)
+            c.enqueue_msgs_with_faults(move msgs, mut t, drop_pct, dup_pct, max_delay)
+        }
+    }
+    let _del: u64 = c.deliver_due()
+    for i in 0u64..n {
+        if !c.nodes[i].crashed && c.nodes[i].node.has_ready() {
+            let msgs: Vec<Message> = c.drain_node_ready(i)
+            c.enqueue_msgs_with_faults(move msgs, mut t, drop_pct, dup_pct, max_delay)
+        }
+    }
+    c.verify_invariants()?
+}
+
+// ---------------------------------------------------------------------------
+// 5 Fundamental Raft Invariant Verifier
+// ---------------------------------------------------------------------------
+
+priv fn SimCluster.record_term_leader(mut c: SimCluster, term: u64, leader_id: u64) fails { InvariantViolation } {
+    for i in 0u64..c.term_leaders.len() {
+        if c.term_leaders[i].0 == term {
+            if c.term_leaders[i].1 != leader_id {
+                fail InvariantViolation.ElectionSafety {
+                    term,
+                    leader_a: c.term_leaders[i].1,
+                    leader_b: leader_id,
+                }
+            }
+            return
+        }
+    }
+    c.term_leaders.push((term, leader_id))
+}
+
+priv fn SimCluster.record_committed_entry(mut c: SimCluster, index: u64, term: u64) {
+    if index == 0u64 {
+        return
+    }
+    for i in 0u64..c.committed_history.len() {
+        if c.committed_history[i].0 == index {
+            return
+        }
+    }
+    c.committed_history.push((index, term))
+}
+
+/// Verifies all 5 fundamental Raft safety invariants across every live node and historical state:
+/// 1. **Election Safety** — at most one leader per term across the entire run.
+/// 2. **Log Matching** — matching `(index, term)` implies identical entry content & matching prefix.
+/// 3. **Leader Completeness** — every leader contains all previously committed `(index, term)` entries.
+/// 4. **State Machine Safety** — no two nodes apply different entries at the same index.
+/// 5. **Monotonic Commit & Apply** — `committed` and `applied` never decrease on any node.
+pub fn SimCluster.verify_invariants(mut c: SimCluster) fails { InvariantViolation } {
+    let n: u64 = c.nodes.len()
+
+    // Invariant 1 (Election Safety) & Invariant 5 (Monotonic Commit/Apply) + record committed history.
+    for i in 0u64..n {
+        if c.nodes[i].crashed {
+            continue
+        }
+        let nid: u64 = c.nodes[i].id
+        let comm: u64 = c.nodes[i].node.raft.raft_log.committed
+        let app: u64 = c.nodes[i].node.raft.raft_log.applied
+        if comm < c.nodes[i].max_seen_commit {
+            fail InvariantViolation.MonotonicCommit {
+                node_id: nid,
+                prev: c.nodes[i].max_seen_commit,
+                now: comm,
+            }
+        }
+        c.nodes[i].max_seen_commit = comm
+        if app < c.nodes[i].max_seen_applied {
+            fail InvariantViolation.MonotonicApply {
+                node_id: nid,
+                prev: c.nodes[i].max_seen_applied,
+                now: app,
+            }
+        }
+        c.nodes[i].max_seen_applied = app
+
+        if c.nodes[i].node.raft.state == StateRole.Leader {
+            let t: u64 = c.nodes[i].node.raft.term
+            c.record_term_leader(t, nid)?
+        }
+
+        // Record committed entries still visible in this node's log.
+        let first: u64 = c.nodes[i].node.raft.raft_log.first_index()
+        if comm >= first {
+            let idx: u64 = first
+            while idx <= comm {
+                let term_res: Result<u64, RaftError> = try c.nodes[i].node.raft.raft_log.term(idx)
+                match term_res {
+                    .Ok(t) => {
+                        if t > 0u64 {
+                            c.record_committed_entry(idx, t)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                idx += 1u64
+            }
+        }
+    }
+
+    // Invariant 3 (Leader Completeness): every live leader must contain every historically committed
+    // `(index, term)` that is >= its compacted index (and if compacted, its snapshot index >= index).
+    for i in 0u64..n {
+        if c.nodes[i].crashed || c.nodes[i].node.raft.state != StateRole.Leader {
+            continue
+        }
+        let lid: u64 = c.nodes[i].id
+        let lterm: u64 = c.nodes[i].node.raft.term
+        let lfirst: u64 = c.nodes[i].node.raft.raft_log.first_index()
+        let llast: u64 = c.nodes[i].node.raft.raft_log.last_index()
+        for j in 0u64..c.committed_history.len() {
+            let ci: u64 = c.committed_history[j].0
+            let ct: u64 = c.committed_history[j].1
+            // Raft Leader Completeness (§5.4.2): any entry created/committed at term `ct`
+            // must be present in the log of every leader of term `lterm >= ct`.
+            if ct > lterm {
+                continue
+            }
+            if ci < lfirst {
+                // Covered by leader's snapshot/compaction; verify at anchor if exact match.
+                if ci == lfirst - 1u64 && !c.nodes[i].node.raft.raft_log.match_term(ci, ct) {
+                    fail InvariantViolation.LeaderCompleteness {
+                        term: lterm,
+                        leader_id: lid,
+                        missing_index: ci,
+                        expected_term: ct,
+                    }
+                }
+                continue
+            }
+            if ci > llast || !c.nodes[i].node.raft.raft_log.match_term(ci, ct) {
+                fail InvariantViolation.LeaderCompleteness {
+                    term: lterm,
+                    leader_id: lid,
+                    missing_index: ci,
+                    expected_term: ct,
+                }
+            }
+        }
+    }
+
+    // Invariant 2 (Log Matching): for every pair of live nodes, if they agree on `(idx, term)`,
+    // then entry payloads at `idx` match and every earlier shared index also matches.
+    for a in 0u64..n {
+        if c.nodes[a].crashed {
+            continue
+        }
+        let ents_a: Vec<Entry> = c.nodes[a].node.raft.raft_log.all_entries()
+        for b in (a + 1u64)..n {
+            if c.nodes[b].crashed {
+                continue
+            }
+            let ents_b: Vec<Entry> = c.nodes[b].node.raft.raft_log.all_entries()
+            if ents_a.is_empty() || ents_b.is_empty() {
+                continue
+            }
+            let start_a: u64 = ents_a[0u64].index
+            let end_a: u64 = ents_a[ents_a.len() - 1u64].index
+            let start_b: u64 = ents_b[0u64].index
+            let end_b: u64 = ents_b[ents_b.len() - 1u64].index
+            let lo: u64 = if start_a > start_b { start_a } else { start_b }
+            let hi: u64 = if end_a < end_b { end_a } else { end_b }
+            if lo > hi {
+                continue
+            }
+            let highest_match: Option<u64> = Option.None
+            let idx: u64 = hi
+            loop {
+                let ea: Entry = ents_a[idx - start_a].clone()
+                let eb: Entry = ents_b[idx - start_b].clone()
+                if ea.term == eb.term {
+                    if ea.entry_type != eb.entry_type
+                        || !bytes_eq(ea.data.view_of(), eb.data.view_of())
+                        || !bytes_eq(ea.context.view_of(), eb.context.view_of())
+                    {
+                        fail InvariantViolation.LogMatching {
+                            node_a: c.nodes[a].id,
+                            node_b: c.nodes[b].id,
+                            index: idx,
+                            term: ea.term,
+                        }
+                    }
+                    if highest_match.is_none() {
+                        highest_match = Option.Some(idx)
+                    }
+                } else if highest_match.is_some() {
+                    fail InvariantViolation.LogMatching {
+                        node_a: c.nodes[a].id,
+                        node_b: c.nodes[b].id,
+                        index: idx,
+                        term: ea.term,
+                    }
+                }
+                if idx == lo {
+                    break
+                }
+                idx -= 1u64
+            }
+        }
+    }
+
+    // Invariant 4 (State Machine Safety): no two nodes ever apply different entries at the same index.
+    for a in 0u64..n {
+        let la: u64 = c.nodes[a].applied_log.len()
+        for b in (a + 1u64)..n {
+            let lb: u64 = c.nodes[b].applied_log.len()
+            for ia in 0u64..la {
+                let ra: AppliedRecord = c.nodes[a].applied_log[ia].clone()
+                for ib in 0u64..lb {
+                    if c.nodes[b].applied_log[ib].index == ra.index {
+                        let rb: AppliedRecord = c.nodes[b].applied_log[ib].clone()
+                        if ra.term != rb.term
+                            || ra.entry_type != rb.entry_type
+                            || !bytes_eq(ra.data.view_of(), rb.data.view_of())
+                        {
+                            fail InvariantViolation.StateMachineSafety {
+                                node_a: c.nodes[a].id,
+                                node_b: c.nodes[b].id,
+                                index: ra.index,
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+}

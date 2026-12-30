@@ -1,0 +1,331 @@
+/// Storage trait and pure in-memory `MemStorage` implementation (`caps: []`, `0 unsafe`).
+///
+/// Mirrors `tikv/raft-rs` `Storage` & `MemStorageCore` while adding `create_snapshot`
+/// with payload retention and compacted-anchor term tracking so `[first_index() - 1, last_index()]`
+/// always preserves the predecessor term across log compactions.
+namespace raft
+
+/// Abstract durable storage backend required by `RaftLog`, `Raft`, and `RawNode`.
+pub trait Storage {
+    /// Returns the persisted `HardState` and `ConfState` at startup.
+    fn initial_state(s: Self) -> RaftState fails { RaftError }
+
+    /// Returns log entries in `[low, high)` bounded to `max_size` approximate bytes
+    /// (always returning at least 1 entry when the range is non-empty).
+    fn entries(s: Self, low: u64, high: u64, max_size: u64) -> Vec<Entry> fails { RaftError }
+
+    /// Returns the term of entry `idx` for `idx in [first_index() - 1, last_index()]`.
+    fn term(s: Self, idx: u64) -> u64 fails { RaftError }
+
+    /// Returns the first log index retrievable via `entries` (`compacted_index + 1`).
+    fn first_index(s: Self) -> u64 fails { RaftError }
+
+    /// Returns the last log index stored (or the snapshot/compacted index if log is empty).
+    fn last_index(s: Self) -> u64 fails { RaftError }
+
+    /// Returns the most recent snapshot covering at least `request_index`.
+    fn snapshot(s: Self, request_index: u64, to: u64) -> Snapshot fails { RaftError }
+}
+
+/// Pure in-memory `Storage` implementation suitable for single-threaded Sans-I/O engines,
+/// deterministic cluster simulation, and tests.
+@derive(std.Eq, std.Show)
+pub struct MemStorage {
+    priv raft_state: RaftState,
+    priv entries: Vec<Entry>,
+    priv snapshot_metadata: SnapshotMetadata,
+    priv snapshot_data: Vec<u8>,
+    priv compacted_index: u64,
+    priv compacted_term: u64,
+    priv trigger_snap_unavailable: bool,
+    priv trigger_log_unavailable: bool,
+}
+
+/// Creates a fresh empty `MemStorage` (`first_index = 1, last_index = 0`).
+pub fn MemStorage.new() -> MemStorage {
+    MemStorage {
+        raft_state: RaftState {
+            hard_state: HardState.empty(),
+            conf_state: ConfState.empty(),
+        },
+        entries: Vec.new<Entry>(),
+        snapshot_metadata: SnapshotMetadata {
+            conf_state: ConfState.empty(),
+            index: 0u64,
+            term: 0u64,
+        },
+        snapshot_data: Vec.new<u8>(),
+        compacted_index: 0u64,
+        compacted_term: 0u64,
+        trigger_snap_unavailable: false,
+        trigger_log_unavailable: false,
+    }
+}
+
+/// Creates a `MemStorage` pre-initialized with `conf_state`.
+pub fn MemStorage.new_with_conf_state(move conf_state: ConfState) -> MemStorage {
+    let s: MemStorage = MemStorage.new()
+    s.raft_state.conf_state = move conf_state
+    s
+}
+
+/// Creates a `MemStorage` pre-initialized with voter IDs `voters`.
+pub fn MemStorage.new_with_voters(move voters: Vec<u64>) -> MemStorage {
+    MemStorage.new_with_conf_state(ConfState.from_voters(move voters))
+}
+
+/// Returns the current `HardState`.
+@inline
+pub fn MemStorage.hard_state(s: MemStorage) -> HardState {
+    s.raft_state.hard_state
+}
+
+/// Persists `hs` as the current `HardState`.
+@inline
+pub fn MemStorage.set_hard_state(mut s: MemStorage, hs: HardState) {
+    s.raft_state.hard_state = hs
+}
+
+/// Returns a clone of the current `ConfState`.
+@inline
+pub fn MemStorage.conf_state(s: MemStorage) -> ConfState {
+    s.raft_state.conf_state.clone()
+}
+
+/// Persists `cs` as the current `ConfState`.
+@inline
+pub fn MemStorage.set_conf_state(mut s: MemStorage, move cs: ConfState) {
+    s.raft_state.conf_state = move cs
+}
+
+/// Configures whether `snapshot()` fails with `SnapshotTemporarilyUnavailable`.
+@inline
+pub fn MemStorage.set_snap_unavailable(mut s: MemStorage, unavailable: bool) {
+    s.trigger_snap_unavailable = unavailable
+}
+
+/// Configures whether `entries()` fails with `LogTemporarilyUnavailable`.
+@inline
+pub fn MemStorage.set_log_unavailable(mut s: MemStorage, unavailable: bool) {
+    s.trigger_log_unavailable = unavailable
+}
+
+/// Returns the current snapshot metadata.
+@inline
+pub fn MemStorage.snapshot_metadata(s: MemStorage) -> SnapshotMetadata {
+    s.snapshot_metadata.clone()
+}
+
+/// Returns a view of the retained entries in memory.
+@inline
+pub fn MemStorage.all_entries_view(s: MemStorage) -> [Entry] {
+    s.entries.view_of()
+}
+
+@inline
+priv fn mem_first_index(s: MemStorage) -> u64 {
+    if !s.entries.is_empty() {
+        s.entries[0u64].index
+    } else {
+        s.compacted_index + 1u64
+    }
+}
+
+@inline
+priv fn mem_last_index(s: MemStorage) -> u64 {
+    if !s.entries.is_empty() {
+        s.entries[s.entries.len() - 1u64].index
+    } else {
+        s.compacted_index
+    }
+}
+
+/// Overwrites storage with `ents` starting from an arbitrary index (helper for unit tests/bootstrapping).
+pub fn MemStorage.set_entries_for_test(mut s: MemStorage, move ents: Vec<Entry>) {
+    s.entries = move ents
+}
+
+/// Appends new entries to `MemStorage`, truncating any conflicting suffix if `ents[0].index`
+/// overlaps existing entries.
+pub fn MemStorage.append(mut s: MemStorage, ents: [Entry]) fails { RaftError } {
+    if ents.len == 0u64 {
+        return
+    }
+    let first: u64 = mem_first_index(s)
+    let last: u64 = mem_last_index(s)
+    let start_idx: u64 = ents[0u64].index
+    if first > start_idx {
+        fail RaftError.Store { err: StorageError.Compacted }
+    }
+    if last + 1u64 < start_idx {
+        fail RaftError.InvalidState { msg: "non-contiguous append to MemStorage" }
+    }
+    if !s.entries.is_empty() {
+        let diff: u64 = start_idx - first
+        s.entries.truncate(diff)
+    }
+    for i in 0u64..ents.len {
+        s.entries.push(ents[i].clone())
+    }
+}
+
+/// Replaces storage contents with `snap`, discarding all entries and updating hard/conf state.
+pub fn MemStorage.apply_snapshot(mut s: MemStorage, move snap: Snapshot) fails { RaftError } {
+    let idx: u64 = snap.metadata.index
+    let term: u64 = snap.metadata.term
+    if mem_first_index(s) > idx && idx != 0u64 {
+        fail RaftError.Store { err: StorageError.SnapshotOutOfDate }
+    }
+    s.snapshot_metadata = snap.metadata.clone()
+    s.snapshot_data = move snap.data
+    s.compacted_index = idx
+    s.compacted_term = term
+    if term > s.raft_state.hard_state.term {
+        s.raft_state.hard_state.term = term
+    }
+    s.raft_state.hard_state.commit = idx
+    s.raft_state.conf_state = snap.metadata.conf_state.clone()
+    s.entries.clear()
+}
+
+/// Creates and stores a snapshot at `index` with optional updated `ConfState` and state-machine `data`.
+pub fn MemStorage.create_snapshot(
+    mut s: MemStorage,
+    index: u64,
+    cs: Option<ConfState>,
+    move data: Vec<u8>,
+) -> Snapshot fails { RaftError } {
+    if index <= s.snapshot_metadata.index {
+        fail RaftError.Store { err: StorageError.SnapshotOutOfDate }
+    }
+    let last: u64 = mem_last_index(s)
+    if index > last {
+        fail RaftError.Store { err: StorageError.Unavailable }
+    }
+    let t: u64 = Storage.term(s, index)?
+    let conf: ConfState = match cs {
+        .Some(c) => c.clone(),
+        .None => s.raft_state.conf_state.clone(),
+    }
+    s.snapshot_metadata = SnapshotMetadata {
+        conf_state: conf.clone(),
+        index,
+        term: t,
+    }
+    s.snapshot_data = data.clone()
+    s.raft_state.conf_state = move conf
+    Snapshot {
+        data: move data,
+        metadata: s.snapshot_metadata.clone(),
+    }
+}
+
+/// Discards all log entries strictly prior to `compact_index`, retaining the term of
+/// `compact_index - 1` as the predecessor anchor.
+pub fn MemStorage.compact(mut s: MemStorage, compact_index: u64) fails { RaftError } {
+    let first: u64 = mem_first_index(s)
+    if compact_index <= first {
+        return
+    }
+    let last: u64 = mem_last_index(s)
+    if compact_index > last + 1u64 {
+        fail RaftError.Store { err: StorageError.Unavailable }
+    }
+    if !s.entries.is_empty() {
+        let drop_n: u64 = compact_index - s.entries[0u64].index
+        if drop_n > 0u64 {
+            let anchor: Entry = s.entries[drop_n - 1u64].clone()
+            s.compacted_index = anchor.index
+            s.compacted_term = anchor.term
+            s.entries.drop_front(drop_n)
+        }
+    }
+}
+
+impl Storage for MemStorage {
+    fn initial_state(s: MemStorage) -> RaftState fails { RaftError } {
+        s.raft_state.clone()
+    }
+
+    fn entries(s: MemStorage, low: u64, high: u64, max_size: u64) -> Vec<Entry> fails { RaftError } {
+        let first: u64 = mem_first_index(s)
+        if low < first {
+            fail RaftError.Store { err: StorageError.Compacted }
+        }
+        let last: u64 = mem_last_index(s)
+        if high > last + 1u64 {
+            fail RaftError.Store { err: StorageError.Unavailable }
+        }
+        if s.trigger_log_unavailable {
+            fail RaftError.Store { err: StorageError.LogTemporarilyUnavailable }
+        }
+        if low >= high || s.entries.is_empty() {
+            return Vec.new<Entry>()
+        }
+        let offset: u64 = s.entries[0u64].index
+        let lo: u64 = low - offset
+        let hi: u64 = high - offset
+        let ents: Vec<Entry> = s.entries.slice(lo, hi)
+        limit_entries_size(mut ents, max_size)
+        ents
+    }
+
+    fn term(s: MemStorage, idx: u64) -> u64 fails { RaftError } {
+        if idx == s.compacted_index {
+            return s.compacted_term
+        }
+        if idx == s.snapshot_metadata.index {
+            return s.snapshot_metadata.term
+        }
+        let offset: u64 = mem_first_index(s)
+        if idx < offset {
+            fail RaftError.Store { err: StorageError.Compacted }
+        }
+        let last: u64 = mem_last_index(s)
+        if idx > last {
+            fail RaftError.Store { err: StorageError.Unavailable }
+        }
+        s.entries[idx - offset].term
+    }
+
+    fn first_index(s: MemStorage) -> u64 fails { RaftError } {
+        mem_first_index(s)
+    }
+
+    fn last_index(s: MemStorage) -> u64 fails { RaftError } {
+        mem_last_index(s)
+    }
+
+    fn snapshot(s: MemStorage, request_index: u64, to: u64) -> Snapshot fails { RaftError } {
+        let _ignored_to: u64 = to
+        if s.trigger_snap_unavailable {
+            fail RaftError.Store { err: StorageError.SnapshotTemporarilyUnavailable }
+        }
+        let snap_idx: u64 = s.snapshot_metadata.index
+        let commit_idx: u64 = s.raft_state.hard_state.commit
+        let meta_index: u64 = if commit_idx > snap_idx { commit_idx } else { snap_idx }
+        let meta_term: u64 = if meta_index == snap_idx {
+            s.snapshot_metadata.term
+        } else if meta_index == s.compacted_index {
+            s.compacted_term
+        } else if !s.entries.is_empty() && meta_index >= s.entries[0u64].index && meta_index <= mem_last_index(s) {
+            s.entries[meta_index - s.entries[0u64].index].term
+        } else {
+            s.snapshot_metadata.term
+        }
+        let final_index: u64 = if meta_index < request_index { request_index } else { meta_index }
+        let data: Vec<u8> = if meta_index == snap_idx {
+            s.snapshot_data.clone()
+        } else {
+            s.snapshot_data.clone()
+        }
+        Snapshot {
+            data: move data,
+            metadata: SnapshotMetadata {
+                conf_state: s.raft_state.conf_state.clone(),
+                index: final_index,
+                term: meta_term,
+            },
+        }
+    }
+}

@@ -1,0 +1,1071 @@
+/// Core protocol types, configuration, state snapshots, and error types for the Sans-I/O
+/// Raft consensus engine (`tikv/raft-rs` / `etcd/raft` design).
+namespace raft
+
+/// Invalid Raft peer ID (`0` is reserved as "no node / unset").
+pub const INVALID_ID: u64 = 0u64
+
+/// Invalid Raft log index (`0` denotes the virtual entry before log index 1).
+pub const INVALID_INDEX: u64 = 0u64
+
+/// Sentinel indicating no byte-size limit for message or ready batching.
+pub const NO_LIMIT: u64 = std.u64.MAX
+
+/// Default maximum pending forwarded `ReadIndex` queue memory (1 MiB).
+pub const DEFAULT_MAX_PENDING_READ_INDEX_SIZE: u64 = 1_048_576u64
+
+/// Campaign kind tag for normal Raft elections.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CampaignType {
+    /// First phase of an election when `Config.pre_vote` is enabled.
+    PreElection,
+    /// Standard election incrementing the local term.
+    Election,
+    /// Immediate election triggered by `MsgTimeoutNow` during leader transfer.
+    Transfer,
+}
+
+/// Wire context marker attached to `RequestVote` messages during leadership transfer
+/// so followers bypass leader-lease checks (`raft-rs` `CAMPAIGN_TRANSFER`).
+pub fn campaign_transfer_context() -> Vec<u8> {
+    std.bytes.of_str("CampaignTransfer")
+}
+
+/// Checks whether a byte slice equals the `CampaignTransfer` marker.
+@inline
+pub fn is_campaign_transfer_context(ctx: [u8]) -> bool {
+    let want: [u8] = "CampaignTransfer"
+    bytes_eq(ctx, want)
+}
+
+/// Constant-time-independent byte-slice equality helper.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the strict majority quorum size for `total` voting members (`total / 2 + 1`).
+@inline
+pub fn majority(total: u64) -> u64 {
+    (total / 2u64) + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Roles & Entry Types
+// ---------------------------------------------------------------------------
+
+/// The consensus role of a Raft node.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum StateRole {
+    /// Replicates logs from the current leader.
+    Follower,
+    /// Collecting pre-votes for `term + 1` without bumping its own term.
+    PreCandidate,
+    /// Campaigning for leadership in `term`.
+    Candidate,
+    /// Authoritative leader for `term`.
+    Leader,
+}
+
+impl std.Default for StateRole {
+    fn default() -> StateRole {
+        StateRole.Follower
+    }
+}
+
+/// Log entry payload classification.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum EntryType {
+    /// Regular application state-machine command.
+    Normal,
+    /// Legacy single-node membership change (`ConfChange`).
+    ConfChange,
+    /// Joint-consensus-capable membership change (`ConfChangeV2`).
+    ConfChangeV2,
+}
+
+impl std.Default for EntryType {
+    fn default() -> EntryType {
+        EntryType.Normal
+    }
+}
+
+/// A single replicated Raft log entry.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub entry_type: EntryType,
+    pub term: u64,
+    pub index: u64,
+    pub data: Vec<u8>,
+    pub context: Vec<u8>,
+}
+
+impl std.Default for Entry {
+    fn default() -> Entry {
+        Entry.new()
+    }
+}
+
+/// Creates an empty normal log entry (`term = 0, index = 0`).
+pub fn Entry.new() -> Entry {
+    Entry {
+        entry_type: EntryType.Normal,
+        term: 0u64,
+        index: 0u64,
+        data: Vec.new<u8>(),
+        context: Vec.new<u8>(),
+    }
+}
+
+/// Creates a normal log entry with explicit `(term, index, data)`.
+pub fn Entry.normal(term: u64, index: u64, move data: Vec<u8>) -> Entry {
+    Entry {
+        entry_type: EntryType.Normal,
+        term,
+        index,
+        data: move data,
+        context: Vec.new<u8>(),
+    }
+}
+
+/// Creates a log entry with explicit type, metadata, payload, and context.
+pub fn Entry.with_context(
+    entry_type: EntryType,
+    term: u64,
+    index: u64,
+    move data: Vec<u8>,
+    move context: Vec<u8>,
+) -> Entry {
+    Entry {
+        entry_type,
+        term,
+        index,
+        data: move data,
+        context: move context,
+    }
+}
+
+/// Approximate serialized byte size of an entry, matching `raft-rs` `entry_approximate_size`.
+@inline
+pub fn Entry.approx_size(e: Entry) -> u64 {
+    e.data.len() + e.context.len() + 12u64
+}
+
+/// Truncates `entries` so the sum of approximate entry sizes stays within `max_size`,
+/// always preserving at least the first entry if `entries` is non-empty.
+pub fn limit_entries_size(mut entries: Vec<Entry>, max_size: u64) {
+    if entries.len() <= 1u64 || max_size == NO_LIMIT {
+        return
+    }
+    let total: u64 = 0u64
+    let keep: u64 = 0u64
+    let n: u64 = entries.len()
+    for i in 0u64..n {
+        let sz: u64 = entries[i].approx_size()
+        if i == 0u64 {
+            total = sz
+            keep = 1u64
+        } else {
+            let next_total: u64 = total.saturating_add(sz)
+            if next_total > max_size {
+                break
+            }
+            total = next_total
+            keep = i + 1u64
+        }
+    }
+    entries.truncate(keep)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration Change & Cluster Membership Types
+// ---------------------------------------------------------------------------
+
+/// Single membership mutation operation.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ConfChangeType {
+    /// Adds a new voter or promotes an existing learner to voter.
+    AddNode,
+    /// Removes a voter or learner from the cluster.
+    RemoveNode,
+    /// Adds a non-voting learner or demotes a voter to learner.
+    AddLearnerNode,
+}
+
+impl std.Default for ConfChangeType {
+    fn default() -> ConfChangeType {
+        ConfChangeType.AddNode
+    }
+}
+
+/// Joint consensus transition strategy for `ConfChangeV2`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ConfChangeTransition {
+    /// Use the simple protocol if possible, otherwise enter joint consensus with `auto_leave = true`.
+    Auto,
+    /// Always enter joint consensus and transition out automatically once committed/applied.
+    Implicit,
+    /// Always enter joint consensus and remain there until an explicit empty `ConfChangeV2` is proposed.
+    Explicit,
+}
+
+impl std.Default for ConfChangeTransition {
+    fn default() -> ConfChangeTransition {
+        ConfChangeTransition.Auto
+    }
+}
+
+/// Legacy V1 configuration change (one peer mutation).
+@derive(std.Eq, std.Show)
+pub struct ConfChange {
+    pub id: u64,
+    pub change_type: ConfChangeType,
+    pub node_id: u64,
+    pub context: Vec<u8>,
+}
+
+impl std.Default for ConfChange {
+    fn default() -> ConfChange {
+        ConfChange {
+            id: 0u64,
+            change_type: ConfChangeType.AddNode,
+            node_id: 0u64,
+            context: Vec.new<u8>(),
+        }
+    }
+}
+
+/// Creates a V1 configuration change.
+pub fn ConfChange.new(change_type: ConfChangeType, node_id: u64) -> ConfChange {
+    ConfChange {
+        id: 0u64,
+        change_type,
+        node_id,
+        context: Vec.new<u8>(),
+    }
+}
+
+/// Converts a V1 `ConfChange` into an equivalent `ConfChangeV2`.
+pub fn ConfChange.into_v2(cc: ConfChange) -> ConfChangeV2 {
+    let changes: Vec<ConfChangeSingle> = Vec.with_capacity<ConfChangeSingle>(1u64)
+    changes.push(ConfChangeSingle {
+        change_type: cc.change_type,
+        node_id: cc.node_id,
+    })
+    ConfChangeV2 {
+        transition: ConfChangeTransition.Auto,
+        changes: move changes,
+        context: cc.context.clone(),
+    }
+}
+
+/// One individual mutation inside a `ConfChangeV2`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct ConfChangeSingle {
+    pub change_type: ConfChangeType,
+    pub node_id: u64,
+}
+
+impl std.Default for ConfChangeSingle {
+    fn default() -> ConfChangeSingle {
+        ConfChangeSingle {
+            change_type: ConfChangeType.AddNode,
+            node_id: 0u64,
+        }
+    }
+}
+
+/// Constructs a `ConfChangeSingle`.
+@inline
+pub fn ConfChangeSingle.new(change_type: ConfChangeType, node_id: u64) -> ConfChangeSingle {
+    ConfChangeSingle { change_type, node_id }
+}
+
+/// V2 configuration change supporting simple single-step changes and Joint Consensus.
+@derive(std.Eq, std.Show)
+pub struct ConfChangeV2 {
+    pub transition: ConfChangeTransition,
+    pub changes: Vec<ConfChangeSingle>,
+    pub context: Vec<u8>,
+}
+
+impl std.Default for ConfChangeV2 {
+    fn default() -> ConfChangeV2 {
+        ConfChangeV2.empty()
+    }
+}
+
+/// Creates an empty `ConfChangeV2` (used to leave a joint configuration).
+pub fn ConfChangeV2.empty() -> ConfChangeV2 {
+    ConfChangeV2 {
+        transition: ConfChangeTransition.Auto,
+        changes: Vec.new<ConfChangeSingle>(),
+        context: Vec.new<u8>(),
+    }
+}
+
+/// Creates a `ConfChangeV2` with the given transition strategy and change list.
+pub fn ConfChangeV2.new(
+    transition: ConfChangeTransition,
+    move changes: Vec<ConfChangeSingle>,
+    move context: Vec<u8>,
+) -> ConfChangeV2 {
+    ConfChangeV2 {
+        transition,
+        changes: move changes,
+        context: move context,
+    }
+}
+
+/// Returns `Some(auto_leave)` if applying this change must enter Joint Consensus,
+/// or `None` if it qualifies for the simple one-step protocol.
+pub fn ConfChangeV2.enter_joint(cc: ConfChangeV2) -> Option<bool> {
+    if cc.transition != ConfChangeTransition.Auto || cc.changes.len() > 1u64 {
+        match cc.transition {
+            ConfChangeTransition.Auto | ConfChangeTransition.Implicit => Option.Some(true),
+            ConfChangeTransition.Explicit => Option.Some(false),
+        }
+    } else {
+        Option.None
+    }
+}
+
+/// Returns `true` if this change leaves an active joint configuration.
+@inline
+pub fn ConfChangeV2.leave_joint(cc: ConfChangeV2) -> bool {
+    cc.transition == ConfChangeTransition.Auto && cc.changes.is_empty()
+}
+
+/// Persistent snapshot of cluster membership, including Joint Consensus state.
+@derive(std.Eq, std.Show)
+pub struct ConfState {
+    pub voters: Vec<u64>,
+    pub learners: Vec<u64>,
+    pub voters_outgoing: Vec<u64>,
+    pub learners_next: Vec<u64>,
+    pub auto_leave: bool,
+}
+
+impl std.Default for ConfState {
+    fn default() -> ConfState {
+        ConfState.empty()
+    }
+}
+
+/// Creates an empty uninitialized `ConfState`.
+pub fn ConfState.empty() -> ConfState {
+    ConfState {
+        voters: Vec.new<u64>(),
+        learners: Vec.new<u64>(),
+        voters_outgoing: Vec.new<u64>(),
+        learners_next: Vec.new<u64>(),
+        auto_leave: false,
+    }
+}
+
+/// Creates a `ConfState` from an initial voter list (and empty learners/outgoing sets).
+pub fn ConfState.from_voters(move voters: Vec<u64>) -> ConfState {
+    ConfState {
+        voters: move voters,
+        learners: Vec.new<u64>(),
+        voters_outgoing: Vec.new<u64>(),
+        learners_next: Vec.new<u64>(),
+        auto_leave: false,
+    }
+}
+
+/// Creates a `ConfState` from explicit voter and learner lists.
+pub fn ConfState.from_voters_and_learners(move voters: Vec<u64>, move learners: Vec<u64>) -> ConfState {
+    ConfState {
+        voters: move voters,
+        learners: move learners,
+        voters_outgoing: Vec.new<u64>(),
+        learners_next: Vec.new<u64>(),
+        auto_leave: false,
+    }
+}
+
+/// Returns `true` if no membership state is recorded.
+pub fn ConfState.is_empty(cs: ConfState) -> bool {
+    cs.voters.is_empty()
+        && cs.learners.is_empty()
+        && cs.voters_outgoing.is_empty()
+        && cs.learners_next.is_empty()
+        && !cs.auto_leave
+}
+
+/// Checks whether two `u64` slices contain the exact same set of IDs (order-independent).
+priv fn u64_set_eq(a: [u64], b: [u64]) -> bool {
+    for i in 0u64..a.len {
+        let x: u64 = a[i]
+        let found: bool = for j in 0u64..b.len {
+            if b[j] == x {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    for i in 0u64..b.len {
+        let y: u64 = b[i]
+        let found: bool = for j in 0u64..a.len {
+            if a[j] == y {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares two `ConfState` values for semantic equality ignoring ID ordering.
+pub fn conf_state_eq(a: ConfState, b: ConfState) -> bool {
+    a.auto_leave == b.auto_leave
+        && u64_set_eq(a.voters.view_of(), b.voters.view_of())
+        && u64_set_eq(a.learners.view_of(), b.learners.view_of())
+        && u64_set_eq(a.voters_outgoing.view_of(), b.voters_outgoing.view_of())
+        && u64_set_eq(a.learners_next.view_of(), b.learners_next.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot, HardState, SoftState, RaftState
+// ---------------------------------------------------------------------------
+
+/// Metadata accompanying a Raft state-machine snapshot.
+@derive(std.Eq, std.Show)
+pub struct SnapshotMetadata {
+    pub conf_state: ConfState,
+    pub index: u64,
+    pub term: u64,
+}
+
+impl std.Default for SnapshotMetadata {
+    fn default() -> SnapshotMetadata {
+        SnapshotMetadata {
+            conf_state: ConfState.empty(),
+            index: 0u64,
+            term: 0u64,
+        }
+    }
+}
+
+/// Point-in-time state machine snapshot and metadata.
+@derive(std.Eq, std.Show)
+pub struct Snapshot {
+    pub data: Vec<u8>,
+    pub metadata: SnapshotMetadata,
+}
+
+impl std.Default for Snapshot {
+    fn default() -> Snapshot {
+        Snapshot.empty()
+    }
+}
+
+/// Creates an empty snapshot (`metadata.index == 0`).
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        data: Vec.new<u8>(),
+        metadata: SnapshotMetadata {
+            conf_state: ConfState.empty(),
+            index: 0u64,
+            term: 0u64,
+        },
+    }
+}
+
+/// Creates a snapshot with explicit metadata and payload.
+pub fn Snapshot.new(index: u64, term: u64, move conf_state: ConfState, move data: Vec<u8>) -> Snapshot {
+    Snapshot {
+        data: move data,
+        metadata: SnapshotMetadata {
+            conf_state: move conf_state,
+            index,
+            term,
+        },
+    }
+}
+
+/// Returns `true` iff this snapshot has no covered log index (`metadata.index == 0`).
+@inline
+pub fn Snapshot.is_empty(s: Snapshot) -> bool {
+    s.metadata.index == 0u64
+}
+
+/// Durable Raft state that MUST be persisted before sending responses/votes.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct HardState {
+    pub term: u64,
+    pub vote: u64,
+    pub commit: u64,
+}
+
+impl std.Default for HardState {
+    fn default() -> HardState {
+        HardState.empty()
+    }
+}
+
+/// Creates a zeroed `HardState`.
+@inline
+pub fn HardState.empty() -> HardState {
+    HardState { term: 0u64, vote: 0u64, commit: 0u64 }
+}
+
+/// Returns `true` if all `HardState` fields are zero.
+@inline
+pub fn HardState.is_empty(hs: HardState) -> bool {
+    hs.term == 0u64 && hs.vote == 0u64 && hs.commit == 0u64
+}
+
+/// Volatile Raft leadership state (not persisted).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SoftState {
+    pub leader_id: u64,
+    pub raft_state: StateRole,
+}
+
+impl std.Default for SoftState {
+    fn default() -> SoftState {
+        SoftState {
+            leader_id: INVALID_ID,
+            raft_state: StateRole.Follower,
+        }
+    }
+}
+
+/// Initial persistent state loaded from `Storage` on node startup.
+@derive(std.Eq, std.Show)
+pub struct RaftState {
+    pub hard_state: HardState,
+    pub conf_state: ConfState,
+}
+
+impl std.Default for RaftState {
+    fn default() -> RaftState {
+        RaftState {
+            hard_state: HardState.empty(),
+            conf_state: ConfState.empty(),
+        }
+    }
+}
+
+/// Returns `true` if the `RaftState` has been initialized with a cluster configuration.
+@inline
+pub fn RaftState.initialized(rs: RaftState) -> bool {
+    !rs.conf_state.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Messages & ReadOnly / Ready Types
+// ---------------------------------------------------------------------------
+
+/// All 19 Raft local and network RPC message types (`eraftpb::MessageType`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum MessageType {
+    /// Local trigger to start an election / pre-election.
+    Hup,
+    /// Local trigger for leader to broadcast heartbeats.
+    Beat,
+    /// Propose entries to be appended to the leader's log.
+    Propose,
+    /// Leader -> Follower log replication RPC.
+    Append,
+    /// Follower -> Leader replication acknowledgement or fast-reject hint.
+    AppendResponse,
+    /// Candidate -> Peer vote solicitation RPC.
+    RequestVote,
+    /// Peer -> Candidate vote decision RPC.
+    RequestVoteResponse,
+    /// Leader -> Follower snapshot installation RPC.
+    Snapshot,
+    /// Leader -> Follower heartbeat / ReadIndex confirmation RPC.
+    Heartbeat,
+    /// Follower -> Leader heartbeat acknowledgement RPC.
+    HeartbeatResponse,
+    /// Local notification that a peer failed to receive the last message.
+    Unreachable,
+    /// Local notification reporting snapshot delivery success or failure.
+    SnapStatus,
+    /// Local trigger for leader to verify quorum activity.
+    CheckQuorum,
+    /// Request leadership transfer to `from`.
+    TransferLeader,
+    /// Leader -> Transferee trigger to immediately start a transfer election.
+    TimeoutNow,
+    /// Linearizable read index request.
+    ReadIndex,
+    /// Linearizable read index response carrying committed index and context.
+    ReadIndexResp,
+    /// PreCandidate -> Peer pre-vote solicitation RPC (PhD §9.6).
+    RequestPreVote,
+    /// Peer -> PreCandidate pre-vote decision RPC.
+    RequestPreVoteResponse,
+}
+
+impl std.Default for MessageType {
+    fn default() -> MessageType {
+        MessageType.Hup
+    }
+}
+
+/// Returns `true` for internal/local message types that must never arrive from the network.
+pub fn is_local_msg(t: MessageType) -> bool {
+    match t {
+        MessageType.Hup
+        | MessageType.Beat
+        | MessageType.Unreachable
+        | MessageType.SnapStatus
+        | MessageType.CheckQuorum => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` for response message types that require a known peer progress entry.
+pub fn is_response_msg(t: MessageType) -> bool {
+    match t {
+        MessageType.AppendResponse
+        | MessageType.RequestVoteResponse
+        | MessageType.HeartbeatResponse
+        | MessageType.Unreachable
+        | MessageType.RequestPreVoteResponse => true,
+        _ => false,
+    }
+}
+
+/// Maps `RequestVote` / `RequestPreVote` to their corresponding response message types.
+pub fn vote_resp_msg_type(t: MessageType) -> MessageType {
+    match t {
+        MessageType.RequestVote => MessageType.RequestVoteResponse,
+        MessageType.RequestPreVote => MessageType.RequestPreVoteResponse,
+        _ => MessageType.RequestVoteResponse,
+    }
+}
+
+/// Complete Raft protocol message envelope (local and network RPCs).
+@derive(std.Eq, std.Show)
+pub struct Message {
+    pub msg_type: MessageType,
+    pub to: u64,
+    pub from: u64,
+    pub term: u64,
+    pub log_term: u64,
+    pub index: u64,
+    pub entries: Vec<Entry>,
+    pub commit: u64,
+    pub commit_term: u64,
+    pub snapshot: Snapshot,
+    pub request_snapshot: u64,
+    pub reject: bool,
+    pub reject_hint: u64,
+    pub context: Vec<u8>,
+    pub priority: i64,
+}
+
+impl std.Default for Message {
+    fn default() -> Message {
+        Message.new(MessageType.Hup)
+    }
+}
+
+/// Creates a zeroed `Message` of type `msg_type`.
+pub fn Message.new(msg_type: MessageType) -> Message {
+    Message {
+        msg_type,
+        to: INVALID_ID,
+        from: INVALID_ID,
+        term: 0u64,
+        log_term: 0u64,
+        index: 0u64,
+        entries: Vec.new<Entry>(),
+        commit: 0u64,
+        commit_term: 0u64,
+        snapshot: Snapshot.empty(),
+        request_snapshot: INVALID_INDEX,
+        reject: false,
+        reject_hint: 0u64,
+        context: Vec.new<u8>(),
+        priority: 0i64,
+    }
+}
+
+/// Creates a `Message` addressed to `to` with type `msg_type`.
+pub fn Message.to_peer(to: u64, msg_type: MessageType) -> Message {
+    let m: Message = Message.new(msg_type)
+    m.to = to
+    m
+}
+
+/// Returns `true` if `ents` continues contiguously after `msg.entries`.
+pub fn is_continuous_ents(msg: Message, ents: [Entry]) -> bool {
+    if !msg.entries.is_empty() && ents.len > 0u64 {
+        let last_idx: u64 = msg.entries[msg.entries.len() - 1u64].index
+        return last_idx + 1u64 == ents[0u64].index
+    }
+    true
+}
+
+/// Consistency strategy for linearizable `ReadIndex` queries.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ReadOnlyOption {
+    /// Confirm leadership with a quorum heartbeat round before answering reads.
+    Safe,
+    /// Answer immediately using the leader lease (requires `check_quorum = true`).
+    LeaseBased,
+}
+
+impl std.Default for ReadOnlyOption {
+    fn default() -> ReadOnlyOption {
+        ReadOnlyOption.Safe
+    }
+}
+
+/// Linearizable read index result delivered through `Ready.read_states`.
+@derive(std.Eq, std.Show)
+pub struct ReadState {
+    pub index: u64,
+    pub request_ctx: Vec<u8>,
+}
+
+/// Outcome of delivering a snapshot to a follower, reported via `RawNode.report_snapshot`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum SnapshotStatus {
+    /// Snapshot transfer completed successfully.
+    Finish,
+    /// Snapshot transfer failed and should be retried later.
+    Failure,
+}
+
+/// Follow-up work produced by `RawNode.advance` / `advance_append` after persisting a `Ready`.
+@derive(std.Eq, std.Show)
+pub struct LightReady {
+    pub commit_index: Option<u64>,
+    pub committed_entries: Vec<Entry>,
+    pub messages: Vec<Message>,
+}
+
+impl std.Default for LightReady {
+    fn default() -> LightReady {
+        LightReady.empty()
+    }
+}
+
+/// Creates an empty `LightReady`.
+pub fn LightReady.empty() -> LightReady {
+    LightReady {
+        commit_index: Option.None,
+        committed_entries: Vec.new<Entry>(),
+        messages: Vec.new<Message>(),
+    }
+}
+
+/// Consumes and returns the committed entries in `lr`, leaving it empty.
+pub fn LightReady.take_committed_entries(mut lr: LightReady) -> Vec<Entry> {
+    std.mem.take(mut lr.committed_entries)
+}
+
+/// Consumes and returns the outbound messages in `lr`, leaving it empty.
+pub fn LightReady.take_messages(mut lr: LightReady) -> Vec<Message> {
+    std.mem.take(mut lr.messages)
+}
+
+/// Complete batch of persistence, state-machine application, and network work produced by `RawNode.ready()`.
+@derive(std.Eq, std.Show)
+pub struct Ready {
+    pub number: u64,
+    pub ss: Option<SoftState>,
+    pub hs: Option<HardState>,
+    pub read_states: Vec<ReadState>,
+    pub entries: Vec<Entry>,
+    pub snapshot: Snapshot,
+    pub is_persisted_msg: bool,
+    pub light: LightReady,
+    pub must_sync: bool,
+}
+
+impl std.Default for Ready {
+    fn default() -> Ready {
+        Ready.empty(0u64)
+    }
+}
+
+/// Creates an empty `Ready` numbered `number`.
+pub fn Ready.empty(number: u64) -> Ready {
+    Ready {
+        number,
+        ss: Option.None,
+        hs: Option.None,
+        read_states: Vec.new<ReadState>(),
+        entries: Vec.new<Entry>(),
+        snapshot: Snapshot.empty(),
+        is_persisted_msg: false,
+        light: LightReady.empty(),
+        must_sync: false,
+    }
+}
+
+/// Borrows the outbound messages that can be sent immediately (leader concurrent replication).
+pub fn Ready.messages(rd: Ready) -> [Message] {
+    if !rd.is_persisted_msg {
+        rd.light.messages.view_of()
+    } else {
+        rd.light.messages.view_of()[0u64..0u64]
+    }
+}
+
+/// Consumes and returns the immediate outbound messages.
+pub fn Ready.take_messages(mut rd: Ready) -> Vec<Message> {
+    if !rd.is_persisted_msg {
+        rd.light.take_messages()
+    } else {
+        Vec.new<Message>()
+    }
+}
+
+/// Borrows the outbound messages that MUST be sent only AFTER persisting `hs`, `entries`, and `snapshot`.
+pub fn Ready.persisted_messages(rd: Ready) -> [Message] {
+    if rd.is_persisted_msg {
+        rd.light.messages.view_of()
+    } else {
+        rd.light.messages.view_of()[0u64..0u64]
+    }
+}
+
+/// Consumes and returns the persisted outbound messages.
+pub fn Ready.take_persisted_messages(mut rd: Ready) -> Vec<Message> {
+    if rd.is_persisted_msg {
+        rd.light.take_messages()
+    } else {
+        Vec.new<Message>()
+    }
+}
+
+/// Borrows committed entries ready to be applied to the state machine.
+@inline
+pub fn Ready.committed_entries(rd: Ready) -> [Entry] {
+    rd.light.committed_entries.view_of()
+}
+
+/// Consumes and returns committed entries ready to be applied.
+@inline
+pub fn Ready.take_committed_entries(mut rd: Ready) -> Vec<Entry> {
+    rd.light.take_committed_entries()
+}
+
+/// Consumes and returns unstable entries to be persisted to storage.
+@inline
+pub fn Ready.take_entries(mut rd: Ready) -> Vec<Entry> {
+    std.mem.take(mut rd.entries)
+}
+
+/// Consumes and returns linearizable read states.
+@inline
+pub fn Ready.take_read_states(mut rd: Ready) -> Vec<ReadState> {
+    std.mem.take(mut rd.read_states)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Derives a deterministic default PRNG seed from a node ID so distinct peers naturally
+/// receive independent election timeout streams without any OS entropy.
+@inline
+@overflow(wrap)
+pub fn default_rng_seed(id: u64) -> u64 {
+    std.rand.splitmix_mix(id ^ 0x9E37_79B9_7F4A_7C15u64)
+}
+
+/// Configuration for a Raft node (`tikv/raft-rs` `Config` + deterministic `rng_seed`).
+@derive(std.Eq, std.Show)
+pub struct Config {
+    /// Local node identity (must be non-zero and unique in the cluster).
+    pub id: u64,
+    /// Number of ticks before a follower/candidate starts an election.
+    pub election_tick: u64,
+    /// Number of ticks between leader heartbeats.
+    pub heartbeat_tick: u64,
+    /// Last applied index when restarting from persisted state (`0` for fresh boot).
+    pub applied: u64,
+    /// Maximum approximate byte size of entries per `Append` message (`0` = at most 1 entry, `NO_LIMIT` = unlimited).
+    pub max_size_per_msg: u64,
+    /// Maximum in-flight `Append` messages per peer during `Replicate` pipelining.
+    pub max_inflight_msgs: u64,
+    /// Leader steps down if a quorum is not recently active during an election timeout.
+    pub check_quorum: bool,
+    /// Enable the Pre-Vote phase (Raft thesis §9.6) to prevent disruptive term bumps from partitioned peers.
+    pub pre_vote: bool,
+    /// Minimum randomized election timeout (`0` defaults to `election_tick`).
+    pub min_election_tick: u64,
+    /// Exclusive upper bound for randomized election timeout (`0` defaults to `2 * election_tick`).
+    pub max_election_tick: u64,
+    /// Linearizable read strategy (`Safe` or `LeaseBased`).
+    pub read_only_option: ReadOnlyOption,
+    /// Skip broadcasting empty `Append` messages immediately upon advancing `committed`.
+    pub skip_bcast_commit: bool,
+    /// Batch contiguous `Append` messages to the same peer when queued in `msgs`.
+    pub batch_append: bool,
+    /// Election priority hint for tie-breaking among equally up-to-date candidates.
+    pub priority: i64,
+    /// Maximum total bytes of uncommitted proposals allowed on the leader (`NO_LIMIT` = unlimited).
+    pub max_uncommitted_size: u64,
+    /// Maximum approximate bytes of committed entries returned in a single `Ready`.
+    pub max_committed_size_per_ready: u64,
+    /// Maximum bytes of forwarded `ReadIndex` messages postponed before the leader commits in its term.
+    pub max_pending_read_index_size: u64,
+    /// Maximum log entries allowed to be applied ahead of `persisted` (`0` = apply only after persist).
+    pub max_apply_unpersisted_log_limit: u64,
+    /// When `true`, followers drop proposals instead of forwarding them to the leader.
+    pub disable_proposal_forwarding: bool,
+    /// Deterministic SplitMix64 seed for randomized election timeout jitter (zero OS RNG).
+    pub rng_seed: u64,
+}
+
+/// Creates a validated default `Config` for peer `id`.
+pub fn Config.new(id: u64) -> Config {
+    let heartbeat: u64 = 2u64
+    Config {
+        id,
+        election_tick: heartbeat * 10u64,
+        heartbeat_tick: heartbeat,
+        applied: 0u64,
+        max_size_per_msg: 0u64,
+        max_inflight_msgs: 256u64,
+        check_quorum: false,
+        pre_vote: false,
+        min_election_tick: 0u64,
+        max_election_tick: 0u64,
+        read_only_option: ReadOnlyOption.Safe,
+        skip_bcast_commit: false,
+        batch_append: false,
+        priority: 0i64,
+        max_uncommitted_size: NO_LIMIT,
+        max_committed_size_per_ready: NO_LIMIT,
+        max_pending_read_index_size: DEFAULT_MAX_PENDING_READ_INDEX_SIZE,
+        max_apply_unpersisted_log_limit: 0u64,
+        disable_proposal_forwarding: false,
+        rng_seed: default_rng_seed(id),
+    }
+}
+
+/// Effective minimum election timeout in ticks.
+@inline
+pub fn Config.effective_min_election_tick(c: Config) -> u64 {
+    if c.min_election_tick == 0u64 {
+        c.election_tick
+    } else {
+        c.min_election_tick
+    }
+}
+
+/// Effective exclusive upper bound for randomized election timeout in ticks.
+@inline
+pub fn Config.effective_max_election_tick(c: Config) -> u64 {
+    if c.max_election_tick == 0u64 {
+        c.election_tick.saturating_mul(2u64)
+    } else {
+        c.max_election_tick
+    }
+}
+
+/// Validates all configuration invariants, failing with `RaftError.ConfigInvalid` on violation.
+pub fn Config.validate(c: Config) fails { RaftError } {
+    if c.id == INVALID_ID {
+        fail RaftError.ConfigInvalid { msg: "invalid node id (must be non-zero)" }
+    }
+    if c.heartbeat_tick == 0u64 {
+        fail RaftError.ConfigInvalid { msg: "heartbeat_tick must be greater than 0" }
+    }
+    if c.election_tick <= c.heartbeat_tick {
+        fail RaftError.ConfigInvalid { msg: "election_tick must be greater than heartbeat_tick" }
+    }
+    let min_t: u64 = c.effective_min_election_tick()
+    let max_t: u64 = c.effective_max_election_tick()
+    if min_t < c.election_tick {
+        fail RaftError.ConfigInvalid { msg: "min_election_tick must not be less than election_tick" }
+    }
+    if min_t >= max_t {
+        fail RaftError.ConfigInvalid { msg: "min_election_tick must be less than max_election_tick" }
+    }
+    if c.max_inflight_msgs == 0u64 {
+        fail RaftError.ConfigInvalid { msg: "max_inflight_msgs must be greater than 0" }
+    }
+    if c.read_only_option == ReadOnlyOption.LeaseBased && !c.check_quorum {
+        fail RaftError.ConfigInvalid { msg: "read_only_option == LeaseBased requires check_quorum == true" }
+    }
+    if c.max_uncommitted_size < c.max_size_per_msg {
+        fail RaftError.ConfigInvalid { msg: "max_uncommitted_size must be >= max_size_per_msg" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Structured storage-layer error.
+@derive(std.Eq, std.Show)
+pub enum StorageError {
+    /// Requested log entries were discarded by compaction.
+    Compacted,
+    /// Requested log index is beyond the available range.
+    Unavailable,
+    /// Log entries are being fetched asynchronously and not ready yet.
+    LogTemporarilyUnavailable,
+    /// Snapshot index is older than the storage's current compacted index.
+    SnapshotOutOfDate,
+    /// Snapshot generation is in progress and temporarily unavailable.
+    SnapshotTemporarilyUnavailable,
+    /// Custom storage failure message.
+    Other { msg: str },
+}
+
+/// Structured deterministic binary codec failure (never traps on untrusted wire bytes).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CodecError {
+    UnexpectedEof,
+    BadVersion { got: u8 },
+    BadTag { expected: u8, got: u8 },
+    MalformedVarint,
+    InvalidEnum { got: u64 },
+    InvalidBool { got: u8 },
+    LimitExceeded,
+    TrailingBytes,
+}
+
+/// Unified Raft engine error type.
+@derive(std.Eq, std.Show)
+pub enum RaftError {
+    /// Storage backend error.
+    Store { err: StorageError },
+    /// Refused stepping a local message through `RawNode.step`.
+    StepLocalMsg,
+    /// Refused stepping a response message from an unknown peer.
+    StepPeerNotFound,
+    /// Proposal could not be accepted (no leader, transfer in progress, removed, or uncommitted limit).
+    ProposalDropped,
+    /// Invalid node `Config`.
+    ConfigInvalid { msg: str },
+    /// Binary codec error.
+    Codec { err: CodecError },
+    /// Invalid configuration change or Joint Consensus transition.
+    ConfChangeError { msg: str },
+    /// `request_snapshot` rejected (leader, no leader, snapshot pending, or term mismatch).
+    RequestSnapshotDropped,
+    /// Internal or caller state violation.
+    InvalidState { msg: str },
+}
