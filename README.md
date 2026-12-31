@@ -1,5 +1,9 @@
 # `raft` — Sans-I/O Distributed Consensus Engine for Blood
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/raft@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 [![Blood v0.0.26](https://img.shields.io/badge/blood-v0.0.26-crimson)](https://github.com/anomalyco/blood)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -139,6 +143,27 @@ The test suite includes 34 test suites covering:
 - Adversarial binary codec decoding & `std.Tape` message roundtrip fuzzing
 - Ported `tikv/raft-rs` protocol scenarios (Raft Paper Figure 8, Pre-Vote under partition, split-vote recovery, CheckQuorum, Leader Transfer, Snapshot installation, ReadIndex, flow control, async Ready)
 - 3-node and 5-node `std.Tape` chaos simulations verifying all 5 Raft invariants (Election Safety, Log Matching, Leader Completeness, State Machine Safety, Monotonic Commit/Apply) on every tick under drops, delays, duplicates, partitions, and crash/restarts.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `slog` 2 using identical fixtures, identical FNV-1a 64-bit output checksums (`3883352808108189613`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 47-raft Benchmark Workload (3-Node In-Memory Raft Election & Batched Log Replication)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.065 ms/call | 0.090 ms/call | **Blood 1.39× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1656 KiB | 2168 KiB | -24% |
+| **Native ELF binary** (stripped release) | 244.7 KiB | 575.5 KiB | -57% |
+| **Release build time** (cold) | 3.2s | 37.0s | 11.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.137 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 105.5 KiB / **37.1 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 68.0 KiB / **30.4 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0` (1.47s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.39× faster natively** (`0.065 ms` vs `0.090 ms`) and Blood runs **100% freestanding in WASM32** (`0.137 ms`, `30.4 KiB` `Oz` gz, `0` host imports), whereas `slog` 2 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -57% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
