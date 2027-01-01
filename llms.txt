@@ -28,3 +28,6 @@
 - `storage.blood` (331 LOC, 0 pub fn, 2 pub types)
 - `tracker.blood` (1221 LOC, 7 pub fn, 12 pub types)
 - `types.blood` (1071 LOC, 11 pub fn, 30 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
