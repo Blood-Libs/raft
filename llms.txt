@@ -1,0 +1,30 @@
+# raft (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O Raft distributed consensus state machine (PreVote, Joint Consensus, ReadIndex, Snapshots, deterministic cluster simulator)
+
+- Version: v0.1.0
+- Package name: raft
+- Install: `blood pkg add github:Blood-Libs/raft@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/raft
+- Docs: https://blood-libs.github.io/raft/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.065 ms vs Rust 0.090 ms (1.39x Rust/Blood)
+- WASM32: Blood 0.137 ms (Rust N/A freestanding)
+- Native ELF: Blood 244.7 KiB vs Rust 575.5 KiB (-57%)
+- Peak RSS: Blood 1656 KiB vs Rust 2168 KiB (-24%)
+
+## Modules (9 source files, 8422 LOC, 32 pub fn)
+- `codec.blood` (626 LOC, 14 pub fn, 10 pub types)
+- `raft.blood` (1534 LOC, 0 pub fn, 1 pub types)
+- `raft_log.blood` (543 LOC, 0 pub fn, 2 pub types)
+- `raw_node.blood` (386 LOC, 0 pub fn, 2 pub types)
+- `read_only.blood` (185 LOC, 0 pub fn, 3 pub types)
+- `sim.blood` (870 LOC, 0 pub fn, 6 pub types)
+- `storage.blood` (331 LOC, 0 pub fn, 2 pub types)
+- `tracker.blood` (1221 LOC, 7 pub fn, 12 pub types)
+- `types.blood` (1071 LOC, 11 pub fn, 30 pub types)
